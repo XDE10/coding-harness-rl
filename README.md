@@ -19,9 +19,9 @@ Single-GPU colocated Agentic Reinforcement Learning (**248-module LoRA `r=32`**)
 
 ## Highlights
 
-- **Single 96 GB GPU Colocated RL (Zero Docker Required)**: Replaces multi-GPU async clusters (e.g., 2×B200 + Docker/Harbor) with a self-contained single-GPU loop: **`0.48s` vLLM Sleep offload**, **`0.11s` runtime LoRA hot-swap**, **`12×–13.5×` Prefix-Merged Multi-Turn Packing**, **Exact Chunked LM-Head Backward** (`248K` vocab, `~40 GiB` peak training VRAM), and **Dual-Ratio `Dr.GRPO × TIS-Clip`** calibration.
+- **Single 96 GB GPU Colocated RL (Zero Docker Required)**: Fits the rollout and training loop on a single GPU: **`0.48s` vLLM Sleep offload**, **`0.11s` runtime LoRA hot-swap**, **`12×–13.5×` fewer packed segments in the measured runs**, **Exact Chunked LM-Head Backward** (`248K` vocab, `~40 GiB` peak training VRAM), and **Dual-Ratio `Dr.GRPO × TIS-Clip`** calibration.
 - **11,220 Paired Evaluation Trials (0 Errored Trials, 0.0% `<think>` Leakage)**: Without cherry-picking per-suite winners, the recommended balanced adapter (`soup_v5_pi_qr_svd`) lifts the **5-suite mean from `33.12% → 44.27%` (`+11.15 pp`)**, outperforming Base on every suite and transferring **`+10.0 pp`** zero-shot to unseen `mini-swe-agent v2`.
-- **Grounded Empirical Audit & Independent Official Docker Spot-Check**: Documents both positive gains and honest negative findings (equal-weight 0.5/0.5 cross-harness `super_*` merges trail Same-Harness Soup; near-zero weight cosine is a LoRA-A init-seed artifact), plus an independent **6-task (34 clean paired trials) official `SWE-bench_Verified` Docker audit** (**`28/28 = 100.0%`** exact agreement on `django` + `sympy` covering 96.7% of the subset; 1 genuine `p2p[:25]` false-positive task exposed on `psf__requests-5414`).
+- **Historical evaluation and Docker cross-check**: Equal-weight cross-harness merges trailed the Pi Soup in the tested matrix. The six-task official cross-check agreed with the lightweight grader in 20/23 executed trials. Three regressions missed by the lightweight runner came from one Requests task.
 - **Portable & One-Click Runnable**: Zero hardcoded personal or Colab paths — all directories resolve dynamically via `OCA_HOME` (`oca/paths.py`), with ready-to-run scripts under `scripts/`.
 
 ---
@@ -32,8 +32,8 @@ Single-GPU colocated Agentic Reinforcement Learning (**248-module LoRA `r=32`**)
 | --- | --- |
 | ![Training Pipeline](docs/figures/explainer_1_training_pipeline.png) | **Single-GPU Colocated RL Loop**: 54-task multi-file pool (`SWE-smith-py` + L2 + L1), 248-module LoRA (DeltaNet + GQA + MLP), `0.48s` Sleep, `0.11s` LoRA hot-swap, `~40 GiB` peak training VRAM. |
 | ![Benchmark Results](docs/figures/explainer_2_benchmark_results.png) | **5-Suite Leaderboard & Negative Super-Adapter Finding**: `soup_v5_pi_qr_svd` lifts the 5-suite mean **`33.12% → 44.27%`** (beating Base on all 5 suites and rescuing `v5_pi_seed2`'s `SWE-OC` drop from `32.5% → 40.0%`); **`+10.0–12.3 pp`** zero-shot on unseen `mini-swe-agent`. Equal-weight 0.5/0.5 cross-harness `super_*` (`40.76%–42.45%`) trail single-harness Pi (`43.55%`) and Same-Harness Soup (`44.27%`). |
-| ![GSPO Discovery](docs/figures/explainer_3_gspo_discovery.png) | **4-Way Algorithm Ablation & GSPO Prefix-Shattering Observation**: On `pi_heldout` (single seed), `Dr.GRPO+TIS` (`47.31%`) > `CISPO` (`46.15%`, shortest tokens) > `Turn-Credit` (`45.77%`, fewest turns) > `GSPO` (`43.85%`, n.s.). Sequence-level `GSPO` slows backward passes **5–6× (`180s → 1,177s`, `29 → 238` segments)**, hypothesized to stem from redundant `</function></function>` tags canonicalized on the next turn. |
-| ![Merging Science](docs/figures/explainer_4_merging_science.png) | **248-Module Weight ($\Delta W$) vs Activation ($\Delta h$) Analysis**: Near-zero weight cosine (`+0.0001`) is a **LoRA-A init-seed artifact** (same-harness diff-seed is also `+0.0001`, vs `+0.0180` same-seed cross-harness). Activation cosine over 16 prompts shows only a modest positive shift (`mean +0.0308`, median `+0.0155`, DeltaNet `+0.0456` > MLP `+0.0134`). |
+| ![GSPO Discovery](docs/figures/explainer_3_gspo_discovery.png) | **4-Way Algorithm Ablation & GSPO Prefix-Shattering Observation**: On `pi_heldout` (single seed), `Dr.GRPO+TIS` (`47.31%`) > `CISPO` (`46.15%`, shortest tokens) > `Turn-Credit` (`45.77%`, fewest turns) > `GSPO` (`43.85%`, n.s.). The historical segment-level GSPO run showed longer training-stage times **~6.5× (`180s → 1,177s`, `29 → 238` segments)**, hypothesized to stem from redundant `</function></function>` tags canonicalized on the next turn. |
+| ![Merging Science](docs/figures/explainer_4_merging_science.png) | **248-Module Weight ($\Delta W$) vs Activation ($\Delta h$) Analysis**: Near-zero weight cosine (`+0.0001`) also appears **within the same harness when both seeds change** (same-harness diff-seed is also `+0.0001`, vs `+0.0180` same-seed cross-harness). Activation cosine over 16 prompts shows only a modest positive shift (`mean +0.0308`, median `+0.0155`, DeltaNet `+0.0456` > MLP `+0.0134`). |
 
 ### V5 5-Benchmark Master Table (`Pass@1`, Task-Level Permutation `p`, 0 Errored Trials)
 
@@ -52,9 +52,11 @@ Single-GPU colocated Agentic Reinforcement Learning (**248-module LoRA `r=32`**)
 | `v5_rft_plus_rl` / `v5_rft_only` | — | `48.46%` / `38.08%` | `46.92%` / `39.62%` | `38.46%` / `33.85%` | `34.17%` / `26.67%` | — |
 | `v5_pi_cispo` / `v5_pi_turn_credit` / `v5_pi_gspo` | — | `46.15%` / `45.77%` / `43.85%` | — | — | — | — |
 
-*\*Zero-Docker `SWE-bench_Verified` 60-task subset covers `django` (36), `sympy` (22), and `requests` (2) in shared Python 3.11 venvs with `p2p[:25]` (`-k` capped at 30). Independent official Docker spot-check (6 cross-repo tasks, 34 clean paired trials): **`28/28 (100.0%)`** exact agreement on `django` + `sympy` (all `16/16` Colab-PASS confirmed `RESOLVED`, including `soup` `8/8` vs `base` `0/7` on 4 Base-failing tasks); `psf__requests-5414` (3.3% minor repo) exposed 1 genuine `p2p[:25]` regression false-positive task (3 trials, overall `31/34 = 91.2%`). See Section 7 of [docs/V5_REPORT_EN.md](docs/V5_REPORT_EN.md).*
+*Historical Docker cross-check across six tasks. Of 23 executed official grades, 20 agreed with the lightweight grader. The broader 31/34 count additionally includes 11 empty-patch local failures. Three lightweight passes failed official regressions on one Requests task. Historical SWE columns use the 60-task lightweight protocol.*
 
 ---
+
+The suite table reports historical point estimates and raw p-values. Within each suite, Holm-adjusted p-values for the recommended Soup are **0.0242 / 0.0968 / 0.2709 / 0.0056 / 1.0000** in the order above. Mini-SWE seed2 has adjusted p=0.0198. The same tasks recur across harnesses. See the [reproduction and evidence index](docs/REPRODUCIBILITY.md) for the selection, evaluator and hardware boundaries.
 
 ## Architecture
 
@@ -89,11 +91,11 @@ git clone https://github.com/XDE10/coding-harness-rl.git
 cd coding-harness-rl
 pip install -e .
 
-# Run all 28 unit tests + 10-attack adversarial anti-hack suite (~5s, no GPU needed)
+# Run CPU unit tests and the 10-case anti-hack suite. CPU PyTorch enables gradient checks.
 bash scripts/verify.sh
 ```
 
-### 2. Single-GPU Setup (Linux — 80 GB / 96 GB GPU)
+### 2. Single-GPU Setup (Linux, bubblewrap, 80–96 GB GPU)
 
 Installs GPU dependencies, `opencode`, `pi`, `mini-swe-agent`, downloads `Qwen/Qwen3.5-9B`, and fetches the recommended pretrained `soup_v5_pi_qr_svd` adapter into `$OCA_HOME` (default `~/.cache/oca`):
 
@@ -121,10 +123,10 @@ HARNESS=pi SPLIT=swe_verified SEEDS="101 102" bash scripts/run_eval.sh
 bash scripts/run_train.sh
 
 # Train a second seed and merge on CPU (~1s) into a balanced Same-Harness Soup
-LORA_SEED=2027 bash scripts/run_train.sh
+HARNESS=pi LORA_SEED=2027 ROLLOUT_SEED=102 OUT_DIR=./runs/v5_pi_seed2 bash scripts/run_train.sh
 python -u -m oca.merge --method qr_svd \
-  --adapter pi_s1=./runs/v5_pi_tis_clip_s2026/checkpoints/step_050:0.5 \
-  --adapter pi_s2=./runs/v5_pi_tis_clip_s2027/checkpoints/step_050:0.5 \
+  --adapter pi_s1=./runs/v5_pi_tis_clip_s2026_r42/checkpoints/step_050:0.5 \
+  --adapter pi_s2=./runs/v5_pi_seed2/checkpoints/step_050:0.5 \
   --out-dir ./runs/soup_v5_pi_qr_svd
 ```
 

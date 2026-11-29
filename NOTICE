@@ -1,12 +1,14 @@
 Coding Harness RL
 
-colab/trl_reward.py includes an adaptation of the tool_efficiency function
+The historical colab/trl_reward.py included an adaptation of the tool_efficiency function
 from Hugging Face TRL, examples/async_grpo_harbor/async_grpo_harbor.py,
 revision b2686bf5c300756cdf878b84f83a48f794e2fb94.
 Copyright 2020-2026 The HuggingFace Team. All rights reserved.
 Licensed under the Apache License, Version 2.0.
 The local adaptation passes the tool budget as an argument.
-See LICENSES/Apache-2.0.txt and docs/upstream.md for source and scope.
+The file and original attribution are available in repository history at
+https://github.com/XDE10/coding-harness-rl/tree/839ae12c539fca93f301066826d4c7416ba1098e
+See the current LICENSE file for the license text.
 
 OpenEnv and Harbor are separately installed dependencies. This snapshot
 does not redistribute their implementations, the referenced model card,

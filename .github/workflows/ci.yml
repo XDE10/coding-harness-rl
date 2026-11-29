@@ -16,5 +16,9 @@ jobs:
           python-version: "3.11"
       - name: Install package
         run: pip install -e .
+      - name: Install CPU PyTorch for the gradient checks
+        run: pip install --index-url https://download.pytorch.org/whl/cpu torch==2.7.1
       - name: Run unit tests & 10-attack adversarial anti-hack suite
+        env:
+          OCA_REQUIRE_TORCH: "1"
         run: bash scripts/verify.sh

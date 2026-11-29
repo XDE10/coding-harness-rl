@@ -49,6 +49,7 @@ def _limits(cpu_seconds: int):
             pass
         os.setsid()
         if os.geteuid() == 0:
+            os.setgroups([])
             os.setgid(65534)
             os.setuid(65534)
     return apply
@@ -162,6 +163,8 @@ def grade_repo(grader_dir: Path, work_dir: Path, timeout: int = 15, tests_subdir
             "PYTHONPATH": os.pathsep.join(py_paths),
             "PYTHONDONTWRITEBYTECODE": "1",
         }
+        if not venv_dir:
+            env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
         py_exe = sys.executable
         if venv_dir:
             cand = Path(venv_dir) / ("Scripts/python.exe" if os.name == "nt" else "bin/python")

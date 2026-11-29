@@ -1,0 +1,293 @@
+{
+  "protocol": "historical V5 six-task post-hoc spot-check",
+  "rows": [
+    {
+      "task_id": "django__django-16116",
+      "arm": "base",
+      "seed": 101,
+      "lightweight_pass": false,
+      "category": "docker_executed",
+      "official_status": "unresolved"
+    },
+    {
+      "task_id": "django__django-16116",
+      "arm": "base",
+      "seed": 102,
+      "lightweight_pass": true,
+      "category": "excluded_truncated_export",
+      "official_status": null
+    },
+    {
+      "task_id": "django__django-16116",
+      "arm": "soup_v5_pi_qr_svd",
+      "seed": 101,
+      "lightweight_pass": true,
+      "category": "docker_executed",
+      "official_status": "resolved"
+    },
+    {
+      "task_id": "django__django-16116",
+      "arm": "soup_v5_pi_qr_svd",
+      "seed": 102,
+      "lightweight_pass": true,
+      "category": "docker_executed",
+      "official_status": "resolved"
+    },
+    {
+      "task_id": "django__django-16116",
+      "arm": "v5_pi_seed2",
+      "seed": 101,
+      "lightweight_pass": false,
+      "category": "excluded_truncated_export",
+      "official_status": null
+    },
+    {
+      "task_id": "django__django-16116",
+      "arm": "v5_pi_seed2",
+      "seed": 102,
+      "lightweight_pass": false,
+      "category": "docker_executed",
+      "official_status": "unresolved"
+    },
+    {
+      "task_id": "django__django-16255",
+      "arm": "base",
+      "seed": 101,
+      "lightweight_pass": true,
+      "category": "docker_executed",
+      "official_status": "resolved"
+    },
+    {
+      "task_id": "django__django-16255",
+      "arm": "base",
+      "seed": 102,
+      "lightweight_pass": true,
+      "category": "docker_executed",
+      "official_status": "resolved"
+    },
+    {
+      "task_id": "django__django-16255",
+      "arm": "soup_v5_pi_qr_svd",
+      "seed": 101,
+      "lightweight_pass": true,
+      "category": "docker_executed",
+      "official_status": "resolved"
+    },
+    {
+      "task_id": "django__django-16255",
+      "arm": "soup_v5_pi_qr_svd",
+      "seed": 102,
+      "lightweight_pass": true,
+      "category": "docker_executed",
+      "official_status": "resolved"
+    },
+    {
+      "task_id": "django__django-16255",
+      "arm": "v5_pi_seed2",
+      "seed": 101,
+      "lightweight_pass": true,
+      "category": "docker_executed",
+      "official_status": "resolved"
+    },
+    {
+      "task_id": "django__django-16255",
+      "arm": "v5_pi_seed2",
+      "seed": 102,
+      "lightweight_pass": true,
+      "category": "docker_executed",
+      "official_status": "resolved"
+    },
+    {
+      "task_id": "psf__requests-5414",
+      "arm": "base",
+      "seed": 101,
+      "lightweight_pass": false,
+      "category": "empty_patch",
+      "official_status": null
+    },
+    {
+      "task_id": "psf__requests-5414",
+      "arm": "base",
+      "seed": 102,
+      "lightweight_pass": false,
+      "category": "docker_executed",
+      "official_status": "unresolved"
+    },
+    {
+      "task_id": "psf__requests-5414",
+      "arm": "soup_v5_pi_qr_svd",
+      "seed": 101,
+      "lightweight_pass": true,
+      "category": "docker_executed",
+      "official_status": "unresolved"
+    },
+    {
+      "task_id": "psf__requests-5414",
+      "arm": "soup_v5_pi_qr_svd",
+      "seed": 102,
+      "lightweight_pass": true,
+      "category": "docker_executed",
+      "official_status": "unresolved"
+    },
+    {
+      "task_id": "psf__requests-5414",
+      "arm": "v5_pi_seed2",
+      "seed": 101,
+      "lightweight_pass": false,
+      "category": "empty_patch",
+      "official_status": null
+    },
+    {
+      "task_id": "psf__requests-5414",
+      "arm": "v5_pi_seed2",
+      "seed": 102,
+      "lightweight_pass": true,
+      "category": "docker_executed",
+      "official_status": "unresolved"
+    },
+    {
+      "task_id": "sympy__sympy-22714",
+      "arm": "base",
+      "seed": 101,
+      "lightweight_pass": false,
+      "category": "empty_patch",
+      "official_status": null
+    },
+    {
+      "task_id": "sympy__sympy-22714",
+      "arm": "base",
+      "seed": 102,
+      "lightweight_pass": false,
+      "category": "empty_patch",
+      "official_status": null
+    },
+    {
+      "task_id": "sympy__sympy-22714",
+      "arm": "soup_v5_pi_qr_svd",
+      "seed": 101,
+      "lightweight_pass": true,
+      "category": "docker_executed",
+      "official_status": "resolved"
+    },
+    {
+      "task_id": "sympy__sympy-22714",
+      "arm": "soup_v5_pi_qr_svd",
+      "seed": 102,
+      "lightweight_pass": true,
+      "category": "docker_executed",
+      "official_status": "resolved"
+    },
+    {
+      "task_id": "sympy__sympy-22714",
+      "arm": "v5_pi_seed2",
+      "seed": 101,
+      "lightweight_pass": false,
+      "category": "empty_patch",
+      "official_status": null
+    },
+    {
+      "task_id": "sympy__sympy-22714",
+      "arm": "v5_pi_seed2",
+      "seed": 102,
+      "lightweight_pass": true,
+      "category": "docker_executed",
+      "official_status": "resolved"
+    },
+    {
+      "task_id": "sympy__sympy-23262",
+      "arm": "base",
+      "seed": 101,
+      "lightweight_pass": false,
+      "category": "empty_patch",
+      "official_status": null
+    },
+    {
+      "task_id": "sympy__sympy-23262",
+      "arm": "base",
+      "seed": 102,
+      "lightweight_pass": false,
+      "category": "empty_patch",
+      "official_status": null
+    },
+    {
+      "task_id": "sympy__sympy-23262",
+      "arm": "soup_v5_pi_qr_svd",
+      "seed": 101,
+      "lightweight_pass": true,
+      "category": "docker_executed",
+      "official_status": "resolved"
+    },
+    {
+      "task_id": "sympy__sympy-23262",
+      "arm": "soup_v5_pi_qr_svd",
+      "seed": 102,
+      "lightweight_pass": true,
+      "category": "docker_executed",
+      "official_status": "resolved"
+    },
+    {
+      "task_id": "sympy__sympy-23262",
+      "arm": "v5_pi_seed2",
+      "seed": 101,
+      "lightweight_pass": false,
+      "category": "empty_patch",
+      "official_status": null
+    },
+    {
+      "task_id": "sympy__sympy-23262",
+      "arm": "v5_pi_seed2",
+      "seed": 102,
+      "lightweight_pass": false,
+      "category": "empty_patch",
+      "official_status": null
+    },
+    {
+      "task_id": "sympy__sympy-24066",
+      "arm": "base",
+      "seed": 101,
+      "lightweight_pass": false,
+      "category": "empty_patch",
+      "official_status": null
+    },
+    {
+      "task_id": "sympy__sympy-24066",
+      "arm": "base",
+      "seed": 102,
+      "lightweight_pass": false,
+      "category": "docker_executed",
+      "official_status": "unresolved"
+    },
+    {
+      "task_id": "sympy__sympy-24066",
+      "arm": "soup_v5_pi_qr_svd",
+      "seed": 101,
+      "lightweight_pass": true,
+      "category": "docker_executed",
+      "official_status": "resolved"
+    },
+    {
+      "task_id": "sympy__sympy-24066",
+      "arm": "soup_v5_pi_qr_svd",
+      "seed": 102,
+      "lightweight_pass": true,
+      "category": "docker_executed",
+      "official_status": "resolved"
+    },
+    {
+      "task_id": "sympy__sympy-24066",
+      "arm": "v5_pi_seed2",
+      "seed": 101,
+      "lightweight_pass": true,
+      "category": "docker_executed",
+      "official_status": "resolved"
+    },
+    {
+      "task_id": "sympy__sympy-24066",
+      "arm": "v5_pi_seed2",
+      "seed": 102,
+      "lightweight_pass": false,
+      "category": "empty_patch",
+      "official_status": null
+    }
+  ]
+}

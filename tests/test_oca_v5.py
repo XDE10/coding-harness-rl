@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from aiohttp import ClientSession, web
 
@@ -521,6 +522,172 @@ class TestOcaV5(unittest.TestCase):
             self.assertEqual(rows[0]["model_patch"], patch)
             self.assertEqual(rows[1]["instance_id"], "django__django-2")
             self.assertEqual(rows[1]["model_patch"], "")
+
+            from oca.eval import prediction_export_counts
+            from oca.rollout import PatchExportError
+            with self.assertRaisesRegex(PatchExportError, "patch_too_large"):
+                _collect_unified_diff(task, work_dir, max_chars=10)
+            (work_dir / "pkg" / "helper.py").write_bytes(b"VAL = 42")
+            (work_dir / "pkg" / "asset.dat").write_bytes(b"\x00\x02binary")
+            exact = _collect_unified_diff(task, work_dir)
+            self.assertIn("No newline at end of file", exact)
+            self.assertIn("GIT binary patch", exact)
+            recs[0]["patch_export_error"] = "patch_too_large"
+            self.assertDictEqual(prediction_export_counts(recs), {"patch_too_large": 1, "flagged": 1})
+            files = export_swebench_predictions(recs, "soup", out_dir, [101])
+            self.assertTrue(all(not json.loads(row)["model_patch"] for row in files[0].read_text().splitlines()))
+
+    def test_eval_cache_rejects_stale_legacy_and_changed_adapter(self):
+        from types import SimpleNamespace
+        from oca.eval import eval_arm
+        from oca.provenance import fingerprint, tree_fingerprint
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "same").mkdir()
+            adapter = root / "adapter"
+            adapter.mkdir()
+            weights = adapter / "adapter_model.safetensors"
+            rec = root / "same" / "ev-same-demo-s101.json"
+            weights.write_bytes(b"old")
+            identity = fingerprint(["opencode", tree_fingerprint(adapter)])
+            trial = {"trial_id": rec.stem, "task_id": "demo", "seed": 101, "kind": "repo_pytest"}
+
+            def cached(identity):
+                return asyncio.run(eval_arm("http://127.0.0.1:0", 0, "same", "policy",
+                                            [SimpleNamespace(id="demo")], [101], root, 1, {},
+                                            identity=identity, cache_only=True))
+
+            rec.write_text(json.dumps(trial), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "stale or missing"):
+                cached(identity)
+            rec.write_text(json.dumps({**trial, "eval_fingerprint": identity}), encoding="utf-8")
+            self.assertEqual(cached(identity)[0]["eval_fingerprint"], identity)
+            weights.write_bytes(b"new")
+            with self.assertRaisesRegex(ValueError, "stale or missing"):
+                cached(fingerprint(["opencode", tree_fingerprint(adapter)]))
+            with self.assertRaisesRegex(ValueError, "stale or missing"):
+                cached(fingerprint(["pi", tree_fingerprint(adapter)]))
+
+    def test_frozen_training_pool_requires_exact_ids(self):
+        from oca.tasks import Task, frozen_training_pool
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            file = root / "pool.json"
+            file.write_text(json.dumps({"n_tasks": 2, "informative_task_ids": ["two", "one"]}), encoding="utf-8")
+            one = Task("one", "train", root, root)
+            two = Task("two", "train", root, root)
+            with patch("oca.tasks.load", return_value=[one]):
+                with self.assertRaisesRegex(ValueError, "missing or invalid 1/2 tasks: two"):
+                    frozen_training_pool(file, True)
+            with patch("oca.tasks.load", return_value=[one, two]):
+                self.assertEqual(frozen_training_pool(file, False), [two, one])
+            file.write_text('["one", "one"]', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "unique task IDs"):
+                frozen_training_pool(file, False)
+
+    def test_resume_ignores_partial_checkpoint_and_keeps_matching_state(self):
+        from oca.checkpoint import COMPLETE, STATE, publish_checkpoint, resume_checkpoint
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "checkpoints"
+            first, partial = root / "step_009", root / "step_010"
+            for directory in (first, partial):
+                directory.mkdir(parents=True)
+                for name in (STATE, "adapter_config.json", "adapter_model.safetensors"):
+                    (directory / name).write_bytes(b"data")
+            publish_checkpoint(first, 9, "a", {"step": 9})
+            self.assertFalse((partial / COMPLETE).exists())
+            self.assertEqual(resume_checkpoint(root, "a", True), (first, 9))
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                resume_checkpoint(root, "b", True)
+            publish_checkpoint(partial, 10, "a", {"step": 10})
+            self.assertEqual(resume_checkpoint(root, "a", True), (partial, 10))
+            self.assertFalse((first / STATE).exists())
+
+    def test_suite_bootstrap_clusters_repeated_tasks(self):
+        from oca.compare_suites import suite_mean_delta
+
+        def report(harness):
+            return {"split": "heldout", "harness": harness, "base_model_identity": {"model": "base"},
+                    "base_missing_or_errored": 0, "expected_trials": 2,
+                    "comparisons": {"soup": {"paired_trials": 2, "missing_or_errored_trials": 0,
+                                             "adapter_sha256": "digest",
+                                             "task_deltas_by_id": {"a": 0.0, "b": 1.0}}}}
+        pi = report("pi")
+        mini = report("mini_swe")
+        first = suite_mean_delta([pi], "soup", 1000)
+        both = suite_mean_delta([pi, mini], "soup", 1000)
+        self.assertEqual(both["n_tasks"], 2)
+        self.assertEqual(both["delta_pass_at_1_pp"], 50.0)
+        self.assertEqual(both["delta_pass_at_1_ci95_pp"], first["delta_pass_at_1_ci95_pp"])
+
+    def test_verified_grader_includes_regressions_beyond_historical_cap(self):
+        from oca.benchmarks.swe_verified import grade_swe_dir
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            grader, work = root / "grader", root / "work"
+            grader.mkdir()
+            work.mkdir()
+            regressions = [f"test_regression.py::test_r{i}" for i in range(27)]
+            (grader / "swe_spec.json").write_text(json.dumps({
+                "fail_to_pass": ["test_regression.py::test_fix"], "pass_to_pass": regressions,
+            }), encoding="utf-8")
+            checks = "".join(f"def test_r{i}():\n    assert {i} < 26\n\n" for i in range(27))
+            (work / "test_regression.py").write_text(checks + "def test_fix():\n    assert True\n", encoding="utf-8")
+            result = grade_swe_dir(grader, work, timeout=15)
+            self.assertEqual((result["status"], result["passed"], result["total"]), ("fail", 27, 28), result)
+
+    def test_required_rollout_isolation_rejects_missing_bubblewrap(self):
+        from oca.rollout import rollout_isolation
+
+        with patch("oca.rollout.probe_bwrap", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "requires working Linux bubblewrap"):
+                rollout_isolation({"rollout": {"require_bwrap": True}})
+            self.assertFalse(rollout_isolation({"rollout": {"require_bwrap": False}})[0])
+
+    @unittest.skipUnless(HAS_TORCH, "torch required for LM-head integration check")
+    def test_lm_head_chunk_gradients_match_full_trajectory_objective(self):
+        import copy
+        from types import SimpleNamespace
+        from oca.train import _chunked_segment_loss_backward, gspo_trajectory_state
+
+        class Backbone(torch.nn.Embedding):
+            def forward(self, input_ids, use_cache=False):
+                return SimpleNamespace(last_hidden_state=super().forward(input_ids).cumsum(dim=1))
+
+        class TinyModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.model = Backbone(13, 5)
+                self.lm_head = torch.nn.Linear(5, 13, bias=False)
+
+        torch.manual_seed(5)
+        actual = TinyModel()
+        reference = copy.deepcopy(actual)
+        segments = [
+            {"input_ids": [1, 2, 3, 4], "target_positions": [0, 1, 2], "target_ids": [2, 3, 4], "adv": 0.75},
+            {"input_ids": [5, 6, 7], "target_positions": [0, 1], "target_ids": [6, 7], "adv": 0.75},
+        ]
+        logps = []
+        for seg in segments:
+            hidden = reference.model(torch.tensor([seg["input_ids"]])).last_hidden_state[0]
+            logits = reference.lm_head(hidden[seg["target_positions"]])
+            current = logits.log_softmax(dim=-1).gather(1, torch.tensor(seg["target_ids"])[:, None]).squeeze(1)
+            seg["hf_old_lp"] = seg["old_logps"] = (current.detach() - 0.002).tolist()
+            logps.append(current)
+        cur = torch.cat(logps)
+        old = torch.tensor([lp for seg in segments for lp in seg["hf_old_lp"]])
+        loss = -0.75 * (cur - old).mean().exp()
+        loss.backward()
+        state = gspo_trajectory_state(segments, [x.detach().tolist() for x in logps], {})
+        self.assertTrue(state[1])
+        for seg in segments:
+            _chunked_segment_loss_backward(actual, seg, 1.0, float(cur.numel()), "gspo", {}, 1, gspo_state=state)
+        for p, expected in zip(actual.parameters(), reference.parameters(), strict=True):
+            torch.testing.assert_close(p.grad, expected.grad, atol=1e-6, rtol=1e-6)
 
     def test_portable_path_and_tool_resolution(self):
         import os

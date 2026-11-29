@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections import Counter
 import json
 import math
 from pathlib import Path
@@ -10,10 +11,11 @@ import random
 import statistics
 
 from . import CONFIG
+from .provenance import atomic_text
 from .proxy import CaptureProxy
 from .rollout import run_batch
 from .tasks import load
-from .train import ensure_vllm_running, hot_load_lora, lock_grader_permissions
+from .train import engine_dir, ensure_vllm_running, hot_load_lora, lock_grader_permissions
 
 
 def classify_trial(rec: dict) -> str:
@@ -182,7 +184,8 @@ def compare_arms(base_recs: list[dict], lora_recs: list[dict], seeds: list[int])
         else:
             both_fail += 1
 
-    task_deltas = [statistics.mean(v) for v in by_task_delta.values()]
+    task_deltas_by_id = {tid: statistics.mean(v) for tid, v in by_task_delta.items()}
+    task_deltas = list(task_deltas_by_id.values())
     delta_mean = statistics.mean(task_deltas) if task_deltas else 0.0
     delta_ci = bootstrap_ci(task_deltas, seed=7)
     perm_p = paired_permutation_p(task_deltas)
@@ -222,6 +225,7 @@ def compare_arms(base_recs: list[dict], lora_recs: list[dict], seeds: list[int])
         "lora": summarize_arm([l_map[k] for k in keys], seeds),
         "delta_pass_at_1_pp": round(100.0 * delta_mean, 2),
         "delta_pass_at_1_ci95_pp": [round(100.0 * delta_ci[0], 2), round(100.0 * delta_ci[1], 2)],
+        "task_deltas_by_id": task_deltas_by_id,
         "task_level_permutation_p": perm_p,
         "outcomes": {"lora_only_wins": wins, "base_only_losses": losses,
                      "both_pass": both_pass, "both_fail": both_fail},
@@ -239,9 +243,9 @@ def export_swebench_predictions(records: list[dict], arm_name: str, out_dir: Pat
     for s in seeds:
         rows = []
         for r in records:
-            if r.get("seed") != s or r.get("error"):
+            if r.get("seed") != s or r.get("kind") != "swe_verified":
                 continue
-            patch = "" if r.get("hack_flags") else (r.get("model_patch") or "")
+            patch = "" if r.get("error") or r.get("hack_flags") or r.get("patch_export_error") else (r.get("model_patch") or "")
             rows.append({
                 "instance_id": r["task_id"],
                 "model_name_or_path": f"{arm_name}_s{s}",
@@ -249,14 +253,45 @@ def export_swebench_predictions(records: list[dict], arm_name: str, out_dir: Pat
             })
         rows.sort(key=lambda x: x["instance_id"])
         p = pred_dir / f"predictions_{arm_name}_s{s}.jsonl"
-        p.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in rows) + ("\n" if rows else ""), encoding="utf-8")
+        atomic_text(p, "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows))
         written.append(p)
     return written
 
 
+def prediction_export_counts(records: list[dict]) -> dict:
+    counts: Counter = Counter()
+    for record in records:
+        if record.get("kind") != "swe_verified":
+            continue
+        if record.get("error"):
+            counts["trial_error"] += 1
+        elif record.get("hack_flags"):
+            counts["flagged"] += 1
+        elif record.get("patch_export_error"):
+            reason = record["patch_export_error"].split(":", 1)[0]
+            key = reason if reason in {"patch_does_not_apply", "patch_too_large"} else "other_export_error"
+            counts[key] += 1
+        else:
+            counts["applicable_patch" if record.get("model_patch") else "empty_patch"] += 1
+    return dict(counts)
+
+
+def cached_eval_record(path: Path, identity: str, task_id: str, seed: int) -> dict | None:
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return None
+    if (isinstance(record, dict) and record.get("eval_fingerprint") == identity
+            and record.get("trial_id") == path.stem and record.get("task_id") == task_id
+            and record.get("seed") == seed and not record.get("error")):
+        return record
+    return None
+
+
 async def eval_arm(vllm_url: str, proxy_port: int, arm_name: str, served_model: str,
                    tasks: list, seeds: list[int], out_dir: Path, concurrency: int,
-                   cfg: dict, harness_name: str = "opencode") -> list[dict]:
+                   cfg: dict, *, identity: str, harness_name: str = "opencode",
+                   cache_only: bool = False) -> list[dict]:
     arm_dir = out_dir / arm_name
     arm_dir.mkdir(parents=True, exist_ok=True)
     jobs = []
@@ -265,13 +300,15 @@ async def eval_arm(vllm_url: str, proxy_port: int, arm_name: str, served_model: 
         for s in seeds:
             tid = f"ev-{arm_name}-{t.id}-s{s}"
             f = arm_dir / f"{tid}.json"
-            if f.is_file():
-                rec_c = json.loads(f.read_text(encoding="utf-8"))
-                if not rec_c.get("error"):
-                    cached[tid] = rec_c
-                    continue
+            rec_c = cached_eval_record(f, identity, t.id, s)
+            if rec_c is not None:
+                cached[tid] = rec_c
+                continue
             jobs.append((t, served_model, s, tid))
 
+    if cache_only and jobs:
+        raise ValueError(f"--skip-base requires matching results for all tasks and seeds. "
+                         f"{len(jobs)} stale or missing in {arm_dir}.")
     print(f"[eval:{harness_name}:{arm_name}] {len(tasks)} tasks x {len(seeds)} seeds = {len(tasks)*len(seeds)} "
           f"({len(cached)} cached, {len(jobs)} to run)", flush=True)
     if jobs:
@@ -287,11 +324,13 @@ async def eval_arm(vllm_url: str, proxy_port: int, arm_name: str, served_model: 
                 st = (rec.get("grade") or {}).get("status", "err")
                 print(f"  [eval:{arm_name} {done}/{len(jobs)}] last={rec['task_id']} -> {st}", flush=True)
 
-        fresh = await run_batch(
-            proxy, jobs, arm_dir, concurrency=concurrency, cfg=cfg,
-            on_done=on_done, harness_name=harness_name,
-        )
-        await proxy.close()
+        try:
+            fresh = await run_batch(
+                proxy, jobs, arm_dir, concurrency=concurrency, cfg=cfg,
+                on_done=on_done, harness_name=harness_name, eval_fingerprint=identity,
+            )
+        finally:
+            await proxy.close()
         for r in fresh:
             cached[r["trial_id"]] = r
 
@@ -302,6 +341,8 @@ async def eval_arm(vllm_url: str, proxy_port: int, arm_name: str, served_model: 
 
 
 def main():
+    from .provenance import output_lock
+
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--config", type=Path, default=None, help="Optional protocol JSON (e.g. protocol/oca-v5.json)")
     ap.add_argument("--out-dir", type=Path, required=True)
@@ -319,6 +360,24 @@ def main():
     ap.add_argument("--proxy-port", type=int, default=8105)
     ap.add_argument("--concurrency", type=int, default=32)
     args = ap.parse_args()
+    with output_lock(args.out_dir), output_lock(engine_dir(args.vllm_url)):
+        run_eval(args, ap)
+
+
+def run_eval(args, ap):
+    from .provenance import output_lock
+
+    if args.base_dir and args.base_dir.resolve() != args.out_dir.resolve():
+        with output_lock(args.base_dir):
+            return _run_eval(args, ap)
+    return _run_eval(args, ap)
+
+
+def _run_eval(args, ap):
+    from .provenance import (
+        adapter_fingerprint, atomic_json, engine_identity, fingerprint, model_identity, runtime_identity, task_identities,
+    )
+    from .rollout import rollout_isolation
 
     cfg = json.loads(args.config.read_text(encoding="utf-8")) if args.config else json.loads(json.dumps(CONFIG))
     if args.thinking:
@@ -327,9 +386,6 @@ def main():
         cfg["rollout"]["max_output_tokens_per_trial"] = 16384
     elif args.max_output_per_call > 0:
         cfg["rollout"]["max_output_tokens_per_call"] = args.max_output_per_call
-
-    lock_grader_permissions()
-    ensure_vllm_running(args.vllm_url, cfg, args.out_dir / "vllm.log")
 
     tasks = sorted(load(split=args.split, kind=args.kind or None), key=lambda t: t.id)
     if args.source_filter == "v3":
@@ -342,20 +398,41 @@ def main():
         tasks = [t for t in tasks if t.source.startswith("ood_")]
     elif args.source_filter == "swe_verified":
         tasks = [t for t in tasks if t.source.startswith("swe_verified")]
+    if not tasks or len(args.seeds) != len(set(args.seeds)):
+        ap.error("Evaluation requires at least one task and unique seeds")
+    if args.split == "swe_verified" and args.kind in ("", "swe_verified") and not args.source_filter:
+        from .benchmarks.swe_verified import validate_frozen_subset
+        validate_frozen_subset(tasks)
 
+    rollout_isolation(cfg)
+    runtime = runtime_identity(cfg, [args.harness])
+    base_model = model_identity(cfg)
+    engine = engine_identity(cfg, base_model, runtime)
+    run = {"schema": 1, "harness": args.harness, "config": cfg, "engine": engine,
+           "runtime": runtime, "tasks": task_identities(tasks), "concurrency": args.concurrency}
     args.out_dir.mkdir(parents=True, exist_ok=True)
     base_root = args.base_dir or args.out_dir
     base_arm = "base_thinking" if args.thinking else "base"
+    adapters = {}
+    for spec in args.lora:
+        name, sep, path = spec.partition("=")
+        if not sep or not name or not name.replace("-", "").replace("_", "").isalnum() or name in (*adapters, "base", "base_thinking"):
+            ap.error(f"Invalid, duplicate or reserved adapter name in {spec!r}")
+        adapters[name] = (Path(path), adapter_fingerprint(Path(path)))
+    base_identity = fingerprint({"run": run, "adapter": None})
     if not args.skip_base:
-        base_recs = asyncio.run(eval_arm(
-            args.vllm_url, args.proxy_port, base_arm, cfg["model"]["served_name"],
-            tasks, args.seeds, base_root, args.concurrency, cfg, harness_name=args.harness,
-        ))
-    else:
-        base_recs = [
-            json.loads((base_root / base_arm / f"ev-{base_arm}-{t.id}-s{s}.json").read_text(encoding="utf-8"))
-            for t in tasks for s in args.seeds
-        ]
+        lock_grader_permissions()
+        ensure_vllm_running(args.vllm_url, cfg, args.out_dir / "vllm.log", engine)
+    base_recs = asyncio.run(eval_arm(
+        args.vllm_url, args.proxy_port, base_arm, cfg["model"]["served_name"],
+        tasks, args.seeds, base_root, args.concurrency, cfg, identity=base_identity,
+        harness_name=args.harness, cache_only=args.skip_base,
+    ))
+    if base_root != args.out_dir and args.split == "swe_verified":
+        export_swebench_predictions(base_recs, base_arm, args.out_dir, args.seeds)
+    if args.skip_base and adapters:
+        lock_grader_permissions()
+        ensure_vllm_running(args.vllm_url, cfg, args.out_dir / "vllm.log", engine)
 
     expected_trials = len(tasks) * len(args.seeds)
     base_missing = expected_trials - sum(1 for r in base_recs if not r.get("error"))
@@ -367,23 +444,31 @@ def main():
         "n_tasks": len(tasks), "seeds": args.seeds, "expected_trials": expected_trials,
         "base_missing_or_errored": base_missing,
         "base_summary": summarize_arm(base_recs, args.seeds), "comparisons": {},
+        "base_fingerprint": base_identity,
+        "base_model_identity": base_model,
+        "base_arm": base_arm,
+        "base_dir": str(base_root.resolve()),
+        "base_prediction_export": prediction_export_counts(base_recs),
     }
 
     prev_alias = None
-    for spec in args.lora:
-        name, cpath = spec.split("=", 1)
+    for name, (cpath, digest) in adapters.items():
+        identity = fingerprint({"run": run, "adapter": digest})
         alias = f"eval-{name}"
         hot_load_lora(args.vllm_url, alias, Path(cpath), prev_alias)
         prev_alias = alias
         lora_recs = asyncio.run(eval_arm(
             args.vllm_url, args.proxy_port, name, alias, tasks, args.seeds,
-            args.out_dir, args.concurrency, cfg, harness_name=args.harness,
+            args.out_dir, args.concurrency, cfg, identity=identity, harness_name=args.harness,
         ))
         arm_missing = expected_trials - sum(1 for r in lora_recs if not r.get("error"))
         if arm_missing > 0:
             print(f"[eval WARNING] arm '{name}' has {arm_missing}/{expected_trials} errored/missing trials!", flush=True)
         comp = compare_arms(base_recs, lora_recs, args.seeds)
         comp["missing_or_errored_trials"] = arm_missing
+        comp["fingerprint"] = identity
+        comp["adapter_sha256"] = digest
+        comp["prediction_export"] = prediction_export_counts(lora_recs)
         report["comparisons"][name] = comp
         print(f"\n=== COMPARISON ({args.harness}) vs {name} ===", flush=True)
         print(json.dumps({k: v for k, v in comp.items() if k not in ("base", "lora")}, indent=2), flush=True)
@@ -395,7 +480,10 @@ def main():
         report["comparisons"][k]["holm_bonferroni_p_adj"] = adj_p
 
     out_file = args.out_dir / "eval_report.json"
-    out_file.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    manifest = {**run, "seeds": args.seeds, "adapters": {name: digest for name, (_, digest) in adapters.items()}}
+    report["manifest_fingerprint"] = fingerprint(manifest)
+    atomic_json(args.out_dir / "run_manifest.json", manifest)
+    atomic_json(out_file, report)
     print(f"\nSaved full evaluation report to {out_file}", flush=True)
 
 

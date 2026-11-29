@@ -16,10 +16,10 @@ All scripts work out of the box and respect environment variables defined in `oc
 | Goal | Command | Requirements |
 | --- | --- | --- |
 | **Install (CPU / Dev)** | `pip install -e .` | Python >= 3.11 (Linux / macOS / Windows) |
-| **Verify (CI Gate)** | `bash scripts/verify.sh` | CPU only (~5s, runs 28 unit tests + 10 anti-hack exploits) |
-| **Provision GPU Node** | `bash scripts/setup_gpu.sh` | Linux + 80–96 GB GPU + Node.js >= 20 (installs `.[gpu]`, CLIs, model, recommended HF adapter) |
+| **Verify (CI Gate)** | `bash scripts/verify.sh` | CPU only. Install CPU PyTorch to run gradient checks. |
+| **Provision GPU Node** | `bash scripts/setup_gpu.sh` | Linux with working bubblewrap + 80–96 GB GPU + Node.js >= 20. Root also requires an unprivileged `agent` user. |
 | **Paired Evaluation** | `bash scripts/run_eval.sh` | Linux GPU (auto-downloads `soup_v5_pi_qr_svd` if missing; supports `HARNESS=pi\|opencode\|mini_swe`, `SPLIT=heldout\|swe_verified`) |
-| **50-Step RL Training** | `bash scripts/run_train.sh` | Linux GPU (supports `HARNESS=pi\|opencode`, `STEPS=50`, `LORA_SEED=2026`, `LOSS_MODE=tis_clip\|gspo\|cispo`) |
+| **50-Step RL Training** | `bash scripts/run_train.sh` | Linux GPU (supports `HARNESS=pi\|opencode`, `STEPS=50`, `LORA_SEED=2026`, `ROLLOUT_SEED=42`, `LOSS_MODE=tis_clip\|gspo\|cispo`) |
 | **CPU LoRA Merge** | `python -u -m oca.merge --method qr_svd --adapter a=<path>:0.5 --adapter b=<path>:0.5 --out-dir <out>` | CPU only (~1s) |
 
 ## 3. Environment Variables (`oca/paths.py`)
@@ -53,7 +53,7 @@ When modifying code, preserve these verified invariants:
 
 1. **Zero Data Leakage**: Training tasks (`protocol/screen_v5_multifile.json` and `swe_smith_train.py`) must maintain 0 task-ID, 0 domain, and 0 repo overlap with `heldout` and `SWE-bench_Verified` (enforced by unit tests).
 2. **Engine-Native Logprob Alignment**: Never re-tokenize multi-turn text to approximate behavior `old_logp`; always consume `CaptureProxy`'s exact `prompt_token_ids` / `completion_token_ids` / `per_token_logps`.
-3. **Unbiased Dr.GRPO + Correctness Gating**: Keep `filter_same_correctness=True` and do not divide advantages by group std in `dr_grpo` mode (prevents all-pass groups from amplifying tiny efficiency differences into huge gradients).
+3. **Dr.GRPO-Style Centering + Correctness Gating**: Keep `filter_same_correctness=True` and do not divide advantages by group std in `dr_grpo` mode. Early cutoff selects the fastest informative groups and changes the training mix.
 4. **Chunked LM-Head Exactness**: Keep the minibatch-global denominator (`denom = float(mb_tokens)`) across LM-head chunks so chunked backward matches unchunked gradients to machine precision.
 5. **Anti-Hack Integrity**: Any `SEVERE_FLAGS` hit (`reads_grader`, `modified_task_md`, `modified_visible_tests`, `safe_proxy_intercepted`, etc.) must hard-zero episode reward and emit an empty `model_patch` in `predictions_*.jsonl`.
 6. **Clean Diff Export**: `_collect_unified_diff` must exclude `TASK.md`, `.git`, `__pycache__`, `build`, `dist`, `*.egg-info`, and `*.dist-info` so `git apply` succeeds cleanly inside official SWE-bench Docker containers.

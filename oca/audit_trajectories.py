@@ -135,13 +135,36 @@ def audit_arm_dir(arm_dir: Path) -> dict:
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--arm", action="append", required=True, help="label=dir_of_trial_jsons (repeatable)")
+    mode = ap.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--arm", action="append", help="label=dir_of_trial_jsons (repeatable)")
+    mode.add_argument("--eval-dir", type=Path, help="Audit the exact trials identified by an evaluation report")
     ap.add_argument("--out", type=Path, default=None)
     args = ap.parse_args()
     out = {}
-    for spec in args.arm:
+    for spec in args.arm or []:
         label, path_str = spec.split("=", 1)
         out[label] = audit_arm_dir(Path(path_str))
+    if args.eval_dir:
+        from .eval import cached_eval_record
+        from .provenance import fingerprint
+
+        report = json.loads((args.eval_dir / "eval_report.json").read_text(encoding="utf-8"))
+        manifest = json.loads((args.eval_dir / "run_manifest.json").read_text(encoding="utf-8"))
+        if fingerprint(manifest) != report["manifest_fingerprint"]:
+            ap.error("The evaluation report and run manifest identify different runs")
+        base = report["base_arm"]
+        arms = [(base, Path(report["base_dir"]), report["base_fingerprint"])]
+        arms.extend((label, args.eval_dir, arm["fingerprint"]) for label, arm in report["comparisons"].items())
+        for label, root, identity in arms:
+            records = []
+            for task in manifest["tasks"]:
+                tid = task["id"]
+                for seed in report["seeds"]:
+                    path = root / label / f"ev-{label}-{tid}-s{seed}.json"
+                    record = cached_eval_record(path, identity, tid, seed)
+                    if record is not None:
+                        records.append(record)
+            out[label] = {**audit_records(records), "missing_or_unmatched": report["expected_trials"] - len(records)}
     txt = json.dumps(out, indent=2) + "\n"
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)

@@ -1,6 +1,7 @@
 {
   "benchmark": "SWE-bench/SWE-bench_Verified (Pure-Python Zero-Docker Verified Subset)",
   "n_verified": 60,
+  "dataset_revision": "78f471bf655a3137b2e8a75af1501690ec009ec3",
   "by_repo": {
     "sympy/sympy": 22,
     "django/django": 36,

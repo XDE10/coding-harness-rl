@@ -76,3 +76,28 @@ def load(split=None, kind=None):
 
 def by_id():
     return {t.id: t for t in load()}
+
+
+def frozen_task_ids(path: Path, key: str) -> tuple[list[str], dict]:
+    document = json.loads(path.read_text(encoding="utf-8"))
+    meta = document if isinstance(document, dict) else {}
+    ids = meta.get(key) if meta else document
+    if (not isinstance(ids, list) or not ids or not all(isinstance(i, str) and i for i in ids)
+            or len(set(ids)) != len(ids)):
+        raise ValueError(f"{path} must declare a non-empty list of unique task IDs")
+    return ids, meta
+
+
+def frozen_training_pool(path: Path, curriculum: bool) -> list[Task]:
+    ids, doc = frozen_task_ids(path, "informative_task_ids")
+    if doc.get("n_tasks", len(ids)) != len(ids):
+        raise ValueError(f"{path} has an inconsistent n_tasks")
+    by_task = {task.id: task for task in load(split="train")}
+    missing = [i for i in ids if i not in by_task or not by_task[i].task_dir.is_dir() or not by_task[i].grader_dir.is_dir()]
+    if missing:
+        raise ValueError(f"Frozen training pool {path}: missing or invalid {len(missing)}/{len(ids)} tasks: {', '.join(missing)}")
+    pool = [by_task[i] for i in ids]
+    if curriculum and "per_task" in doc:
+        rates = {r["task_id"]: r["pass_rate"] for r in doc["per_task"]}
+        pool.sort(key=lambda task: (-rates.get(task.id, 0.5), task.id))
+    return pool

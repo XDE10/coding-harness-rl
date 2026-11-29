@@ -19,9 +19,9 @@
 
 ## 核心亮点
 
-- **单张 96 GB / 80 GB GPU 训推共生（免 Docker）**：无需多卡集群（如 2×B200 + Docker/Harbor），在单卡闭环实现 **`0.48s` vLLM Sleep 显存卸载**、**`0.11s` LoRA 运行时热切换**、**`12×–13.5×` 多轮前缀合并打包**、**248K 词表精确分块 LM-Head 反传**（峰值训练显存 `~40 GiB`）以及 **双比率 `Dr.GRPO × TIS-Clip`** 训推偏移纠偏。
+- **单张 96 GB / 80 GB GPU 训推共生（免 Docker）**：无需多卡集群（如 2×B200 + Docker/Harbor），在单卡闭环实现 **`0.48s` vLLM Sleep 显存卸载**、**`0.11s` LoRA 运行时热切换**、**前缀合并后段数减少到原来的约 1/12–1/13.5**、**248K 词表精确分块 LM-Head 反传**（峰值训练显存 `~40 GiB`）以及 **双比率 `Dr.GRPO × TIS-Clip`** 训推偏移纠偏。
 - **11,220 场严格隔离配对评测（0 报错、0.0% `<think>` 泄露）**：不挑榜看单个默认推荐模型 `soup_v5_pi_qr_svd`，5 项基准总均分从 **`33.12%` 提升至 `44.27%`（`+11.15 pp`）**，5 套基准全线超越基座，在训练完全未见过的第 3 套框架 `mini-swe-agent v2` 上零样本提升 **`+10.0 pp`**。
-- **克制实证审计 + 独立官方 SWE-bench Docker 抽检**：如实记录阴性发现（0.5/0.5 等权跨工具 `super_*` 均分落后于同工具 Soup；权重余弦近零实为 LoRA-A 初始化种子效应），并对 360 场重测导出的真实 `git diff` 补丁抽取跨全部 3 仓的 **6 题（34 个有效配对 trial）** 送入本地官方 `SWE-bench_Verified` Docker 容器复核：**`django` + `sympy`（占 96.7%）达成 `28/28 = 100.0%` 完全一致**，同时在占比 3.3% 的 `psf__requests-5414` 上实锤定位出 1 题 `p2p[:25]` 截断回归假阳性（总一致率 `31/34 = 91.2%`）。
+- **历史评测与官方 Docker 抽检**：本次矩阵里，等权跨工具合并的五套均值低于 Pi Soup。6 题抽检中有 23 条实际执行的官方结果，20 条与轻量评分一致。同一道 Requests 题有 3 条轻量通过未通过官方回归。
 - **零硬编码、下载即一键可跑**：彻底移除 `/content/...` 等个人/Colab 硬编码路径，所有路径通过 `oca/paths.py` 与环境变量（`OCA_HOME` 等）动态解析，内置 `scripts/` 一键脚本。
 
 ---
@@ -32,8 +32,8 @@
 | --- | --- |
 | ![Training Pipeline](docs/figures/explainer_1_training_pipeline.png) | **单卡共生 RL 闭环**：54 题多文件训练池（`SWE-smith-py` + L2 + L1）、248 模块 LoRA（DeltaNet + GQA + MLP）、`0.48s` Sleep、`0.11s` 热切换、峰值显存 `~40 GiB`。 |
 | ![Benchmark Results](docs/figures/explainer_2_benchmark_results.png) | **5 基准总榜与 Super-Adapter 阴性结论**：同工具 `soup_v5_pi_qr_svd` 将 5 项均分拉升至 **`44.27%`**（救回 `v5_pi_seed2` 在 `SWE-OC` 上的偏科坍塌 `32.5% → 40.0%`）；未见工具 `mini-swe` 零样本提升 **`+10.0–12.3 pp`**。三套 0.5/0.5 跨工具 `super_*`（`40.76%–42.45%`）均未超过单工具 Pi（`43.55%`）与同工具 Soup（`44.27%`）。 |
-| ![GSPO Discovery](docs/figures/explainer_3_gspo_discovery.png) | **四算法消融与 GSPO 前缀崩塌观察**：`pi_heldout` 单种子对照下 `Dr.GRPO+TIS`（`47.31%`）> `CISPO`（`46.15%`，token 最短）> `Turn-Credit`（`45.77%`，轮数最少）> `GSPO`（`43.85%`，n.s.）。序列级 `GSPO` 导致反传变慢 **5–6×（`180s → 1,177s`，段数 `29 → 238`）**，推测与重复闭合标签 `</function></function>` 在下一轮被规范化有关。 |
-| ![Merging Science](docs/figures/explainer_4_merging_science.png) | **248 模块权重（$\Delta W$）vs 激活（$\Delta h$）几何分析**：权重余弦近零（`+0.0001`）经同/异初始化种子对照证伪为 **LoRA-A 初始化种子效应**；16 条 prompt 上的激活余弦均值仅弱正偏移（`+0.0308`，中位数 `+0.0155`，DeltaNet `+0.0456` > MLP `+0.0134`）。 |
+| ![GSPO Discovery](docs/figures/explainer_3_gspo_discovery.png) | **四算法消融与 GSPO 前缀崩塌观察**：`pi_heldout` 单种子对照下 `Dr.GRPO+TIS`（`47.31%`）> `CISPO`（`46.15%`，token 最短）> `Turn-Credit`（`45.77%`，轮数最少）> `GSPO`（`43.85%`，n.s.）。历史按打包段计算 GSPO 的训练阶段耗时增加 **约 6.5 倍（`180s → 1,177s`，段数 `29 → 238`）**，推测与重复闭合标签 `</function></function>` 在下一轮被规范化有关。 |
+| ![Merging Science](docs/figures/explainer_4_merging_science.png) | **248 模块权重（$\Delta W$）vs 激活（$\Delta h$）几何分析**：权重余弦近零（`+0.0001`）在同工具同时更换初始化和 rollout 种子时也出现；16 条 prompt 上的激活余弦均值仅弱正偏移（`+0.0308`，中位数 `+0.0155`，DeltaNet `+0.0456` > MLP `+0.0134`）。 |
 
 ### V5 五基准配对总表（`Pass@1`，任务级置换检验 `p`，0 报错）
 
@@ -52,9 +52,11 @@
 | `v5_rft_plus_rl` / `v5_rft_only` | — | `48.46%` / `38.08%` | `46.92%` / `39.62%` | `38.46%` / `33.85%` | `34.17%` / `26.67%` | — |
 | `v5_pi_cispo` / `v5_pi_turn_credit` / `v5_pi_gspo` | — | `46.15%` / `45.77%` / `43.85%` | — | — | — | — |
 
-*\*注：无 Docker 的 60 题 `SWE-bench_Verified` 子集覆盖 `django`（36）、`sympy`（22）、`requests`（2），运行于共享 Python 3.11 venv 且 `pytest` 回归截断为 `p2p[:25]`（`-k` 上限 30）。独立本地官方 Docker 抽检（6 题跨全部 3 仓、34 个有效配对 trial）：`django` + `sympy` 达成 **`28/28（100.0%）`** 完全一致（Colab 判过 `16/16` 全部官方容器 `RESOLVED`，含 4 道 Base 失败题上 `soup` `8/8` vs `base` `0/7`）；占比 3.3% 的 `psf__requests-5414` 真实暴露 1 题 `p2p[:25]` 截断假阳性（3 个 trial，总一致率 `31/34 = 91.2%`）。详见 [中文技术报告第 9 节](docs/V5_EXPLAINER_ZH.md#9-局限性工程避坑实录与未来方向)。*
+*历史 Docker 抽检覆盖 6 道题。23 条实际执行的官方结果中有 20 条与轻量评分一致。全口径 31/34 另计 11 条无补丁的本地失败。3 条轻量通过未通过官方回归，集中在同一道 Requests 题。上表 SWE 两列沿用当时 60 题轻量评分协议。*
 
 ---
+
+上表为历史点估计与原始 p 值。按表中套件顺序，推荐 Soup 在各套内做 Holm 校正后为 **0.0242 / 0.0968 / 0.2709 / 0.0056 / 1.0000**。mini-swe-agent 上的 seed2 校正后为 0.0198。不同工具复用了同批任务。选择偏差、评分协议与硬件口径见 [复现与证据索引](docs/REPRODUCIBILITY.md)。
 
 ## 系统架构
 
@@ -89,7 +91,7 @@ git clone https://github.com/XDE10/coding-harness-rl.git
 cd coding-harness-rl
 pip install -e .
 
-# 一键运行全部 28 项单元测试 + 10 项防奖励作弊攻防回归（约 5 秒，无需 GPU）
+# 运行 CPU 单元测试与 10 项防奖励作弊回归。安装 CPU PyTorch 后可运行梯度检查。
 bash scripts/verify.sh
 ```
 
@@ -121,10 +123,10 @@ HARNESS=pi SPLIT=swe_verified SEEDS="101 102" bash scripts/run_eval.sh
 bash scripts/run_train.sh
 
 # 再训第 2 个随机种子，并在 CPU 上 1 秒精确合并为同工具 Soup
-LORA_SEED=2027 bash scripts/run_train.sh
+HARNESS=pi LORA_SEED=2027 ROLLOUT_SEED=102 OUT_DIR=./runs/v5_pi_seed2 bash scripts/run_train.sh
 python -u -m oca.merge --method qr_svd \
-  --adapter pi_s1=./runs/v5_pi_tis_clip_s2026/checkpoints/step_050:0.5 \
-  --adapter pi_s2=./runs/v5_pi_tis_clip_s2027/checkpoints/step_050:0.5 \
+  --adapter pi_s1=./runs/v5_pi_tis_clip_s2026_r42/checkpoints/step_050:0.5 \
+  --adapter pi_s2=./runs/v5_pi_seed2/checkpoints/step_050:0.5 \
   --out-dir ./runs/soup_v5_pi_qr_svd
 ```
 
@@ -174,7 +176,7 @@ coding-harness-rl/
 ├── protocol/                   # 冻结 V5 配置（oca-v5.json）、54 题训练池、60 题 SWE 列表与 L1 清单
 ├── data/ & tasks/ & grader/    # 清洗后的 L1 单文件、L2 多文件 repo_pytest 与 L3 开源 OOD 套件
 ├── docs/                       # V5_EXPLAINER_ZH.md、V5_REPORT_EN.md 与 4 张高清图解
-└── tests/                      # 28 项本地 CPU 单元测试（test_oca_v4.py + test_oca_v5.py）
+└── tests/                      # 本地 CPU 单元测试（test_oca_v4.py + test_oca_v5.py）
 ```
 
 ---

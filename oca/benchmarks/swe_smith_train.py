@@ -21,6 +21,8 @@ import subprocess
 import sys
 
 from .. import ROOT
+from ..provenance import atomic_json
+from ..tasks import frozen_task_ids
 from .swe_verified import (
     SWE_VERIFIED_ALL_REPOS,
     apply_patch_in_dir,
@@ -91,6 +93,21 @@ def _ensure_swesmith_mirror(clone_root: Path, raw_repo: str) -> Path:
     return dst
 
 
+def smith_task_id(raw_id: str) -> str:
+    iid = raw_id if raw_id.startswith("smith-") else f"smith-{raw_id}"
+    return "".join(ch if ch.isalnum() or ch in "-_." else "-" for ch in iid)[:72]
+
+
+def pin_mirror(repo: Path, commit: str) -> None:
+    if len(commit) != 40 or any(c not in "0123456789abcdef" for c in commit):
+        raise ValueError(f"Invalid pinned mirror commit: {commit!r}")
+    git = ["git", "-C", str(repo)]
+    if subprocess.run([*git, "cat-file", "-e", commit + "^{commit}"], timeout=10, capture_output=True).returncode:
+        subprocess.run([*git, "-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=12",
+                        "fetch", "--depth", "1", "origin", commit], timeout=180, check=True)
+    subprocess.run([*git, "checkout", "--detach", commit], timeout=30, check=True, capture_output=True)
+
+
 def _ensure_smith_venv(venv_root: Path, slug: str, mirror: Path, extra_deps: list[str], py_version: str = "3.11") -> Path:
     """Create cached Python 3.11 `uv venv` with ONLY third-party deps (uninstalls repo itself so workspace wins)."""
     vdir = venv_root / f"smith_{slug}_py{py_version.replace('.', '')}"
@@ -142,14 +159,22 @@ def build_swe_smith_train(
     max_total: int = 160,
     max_per_repo: int = 16,
     dataset_name: str = "SWE-bench/SWE-smith-py",
+    protocol_file: Path | None = None,
 ) -> dict:
     from datasets import load_dataset
 
     print(f"[swe_smith] streaming {dataset_name} (0% overlap with {len(SWE_VERIFIED_ALL_REPOS)} SWE-bench Verified repos)...", flush=True)
-    ds = load_dataset(dataset_name, split="train", streaming=True)
+    frozen, config = frozen_task_ids(protocol_file, "informative_task_ids") if protocol_file else ([], {})
+    wanted_ids = {i for i in frozen if i.startswith("smith-")}
+    mirror_commits = config.get("mirror_commits", {})
+    revision = config.get("dataset_revision")
+    if protocol_file and (not wanted_ids or not revision or not mirror_commits):
+        raise ValueError("A frozen SWE-smith build requires smith IDs, dataset_revision and mirror_commits")
+    ds = load_dataset(dataset_name, split="train", streaming=True, revision=revision)
 
     # Dynamically collect candidates grouped by raw `swesmith/...` mirror repo (excluding Verified repos!)
     by_raw_repo: dict[str, list[dict]] = {}
+    selected: set[str] = set()
     scanned = 0
     for row in ds:
         scanned += 1
@@ -159,6 +184,16 @@ def build_swe_smith_train(
             continue
         if not (row.get("problem_statement") and row.get("patch") and row.get("FAIL_TO_PASS")):
             continue
+        if wanted_ids:
+            iid = smith_task_id(str(row["instance_id"]))
+            if iid in wanted_ids and iid not in selected:
+                if raw_repo not in mirror_commits:
+                    raise ValueError(f"No pinned mirror commit for {raw_repo}")
+                by_raw_repo.setdefault(raw_repo, []).append({**dict(row), "_norm_repo": norm_repo})
+                selected.add(iid)
+                if selected == wanted_ids:
+                    break
+            continue
         bucket = by_raw_repo.setdefault(raw_repo, [])
         if len(bucket) < max_per_repo * 2:
             bucket.append({**dict(row), "_norm_repo": norm_repo})
@@ -166,6 +201,8 @@ def build_swe_smith_train(
             break
         if scanned >= 25_000:
             break
+    if wanted_ids - selected:
+        raise ValueError(f"Frozen SWE-smith IDs missing at {revision}: {sorted(wanted_ids - selected)}")
 
     # Prioritize proven 100%-verified repos first (saves ~5 min probing broken repos on fresh VMs)
     ordered_repos = sorted(
@@ -182,15 +219,18 @@ def build_swe_smith_train(
     accepted: list[dict] = []
 
     for raw_repo in ordered_repos:
-        if len(accepted) >= max_total:
+        if not wanted_ids and len(accepted) >= max_total:
             break
         norm_repo = _normalize_repo_name(raw_repo)
         cands = by_raw_repo[raw_repo]
         slug = norm_repo.replace("/", "_").replace("-", "_").lower()
-        want = min(max_per_repo, max_total - len(accepted))
+        want = len(cands) if wanted_ids else min(max_per_repo, max_total - len(accepted))
         print(f"[swe_smith] probing {raw_repo} ({norm_repo}, want {want}/{len(cands)})...", flush=True)
         try:
             mirror = _ensure_swesmith_mirror(clone_root, raw_repo)
+            commit = mirror_commits.get(raw_repo, "HEAD")
+            if commit != "HEAD":
+                pin_mirror(mirror, commit)
             extra_deps = PREFERRED_SMITH_REPOS.get(norm_repo, [])
             vdir = _ensure_smith_venv(venv_root, slug, mirror, extra_deps)
         except Exception as e:
@@ -200,11 +240,10 @@ def build_swe_smith_train(
         got = 0
         consecutive_errs = 0
         for row in cands:
-            if got >= want or consecutive_errs >= 4:
+            if got >= want or (not wanted_ids and consecutive_errs >= 4):
                 break
             raw_id = str(row.get("instance_id") or f"smith-{slug}-{got}")
-            iid = f"smith-{raw_id}" if not raw_id.startswith("smith-") else raw_id
-            iid = "".join(ch if ch.isalnum() or ch in "-_." else "-" for ch in iid)[:72]
+            iid = smith_task_id(raw_id)
             tdir = out_dir / "tasks" / iid
             gdir = out_dir / "grader" / iid
             f2p = parse_swe_test_list(row.get("FAIL_TO_PASS"))
@@ -213,11 +252,14 @@ def build_swe_smith_train(
             if not f2p or not bug_patch.strip():
                 continue
 
-            if not (tdir / "TASK.md").is_file() or not (gdir / "swe_spec.json").is_file():
+            spec_path = gdir / "swe_spec.json"
+            cached_spec = json.loads(spec_path.read_text(encoding="utf-8")) if spec_path.is_file() else {}
+            if (not (tdir / "TASK.md").is_file() or not cached_spec
+                    or (wanted_ids and (cached_spec.get("base_commit"), cached_spec.get("dataset_revision")) != (commit, revision))):
                 shutil.rmtree(tdir, ignore_errors=True)
                 shutil.rmtree(gdir, ignore_errors=True)
                 try:
-                    export_commit(mirror, "HEAD", tdir)
+                    export_commit(mirror, commit, tdir)
                 except Exception as exc:
                     print(f"  [rej {iid}] export_commit err: {exc}", flush=True)
                     consecutive_errs += 1
@@ -247,6 +289,8 @@ def build_swe_smith_train(
                     "instance_id": iid,
                     "repo": norm_repo,
                     "raw_repo": raw_repo,
+                    "base_commit": commit,
+                    "dataset_revision": revision,
                     "runner": "pytest",
                     "venv_dir": str(vdir),
                     "reverse_gold_patch": True,  # git apply -R reverts bug_patch -> GOLD!
@@ -291,9 +335,13 @@ def build_swe_smith_train(
     assert not (used_repos & SWE_VERIFIED_ALL_REPOS), f"Contamination detected: {used_repos & SWE_VERIFIED_ALL_REPOS}"
 
     accepted.sort(key=lambda r: r["id"])
-    (out_dir / "manifest.json").write_text(json.dumps({"tasks": accepted}, indent=2) + "\n", encoding="utf-8")
+    missing = wanted_ids - {row["id"] for row in accepted}
+    if missing:
+        raise RuntimeError(f"Frozen SWE-smith tasks failed build or grading: {sorted(missing)}")
+    atomic_json(out_dir / "manifest.json", {"tasks": accepted, "dataset_revision": revision, "mirror_commits": mirror_commits})
     summary = {
         "source": dataset_name,
+        "dataset_revision": revision,
         "n_train_tasks": len(accepted),
         "zero_overlap_with_swe_verified": True,
         "by_repo": dict(Counter(a["repo"] for a in accepted)),
@@ -312,8 +360,10 @@ def main():
     ap.add_argument("--clone-root", type=Path, default=default_swe_mirrors_dir())
     ap.add_argument("--max-total", type=int, default=160)
     ap.add_argument("--max-per-repo", type=int, default=16)
+    ap.add_argument("--protocol", type=Path, help="Build the exact SWE-smith IDs from a frozen training manifest")
     args = ap.parse_args()
-    build_swe_smith_train(args.out_dir, args.venv_root, args.clone_root, args.max_total, args.max_per_repo)
+    build_swe_smith_train(args.out_dir, args.venv_root, args.clone_root, args.max_total, args.max_per_repo,
+                          protocol_file=args.protocol)
 
 
 if __name__ == "__main__":

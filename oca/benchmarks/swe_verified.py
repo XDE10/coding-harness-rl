@@ -28,6 +28,8 @@ import time
 
 from .. import ROOT
 from ..grade import _limits, _parse_pytest_counts, _safe_copy_tree
+from ..provenance import atomic_json
+from ..tasks import frozen_task_ids, load
 
 # All 12 official SWE-bench Verified repos (used by SWE-smith loader to guarantee 0% repo leakage)
 SWE_VERIFIED_ALL_REPOS = frozenset({
@@ -318,6 +320,8 @@ def grade_swe_dir(
             "PYTHONDONTWRITEBYTECODE": "1",
             "HOME": str(tmp_p),
         }
+        if not use_venv:
+            env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
         if use_venv:
             env["VIRTUAL_ENV"] = str(use_venv)
         if os.name == "nt":
@@ -334,7 +338,9 @@ def grade_swe_dir(
                         "passed": 0, "total": 0, "wall_seconds": round(time.monotonic() - started, 3)}
             cmd = [py_exe, "-B", "tests/runtests.py", "--verbosity=1", "--parallel=1", *labels]
         else:
-            targets = list(dict.fromkeys([*f2p, *p2p[:25]]))
+            # Preserve historical SWE-smith reward shaping; Verified scoring runs every listed regression.
+            regressions = p2p[:25] if spec.get("reverse_gold_patch") else p2p
+            targets = list(dict.fromkeys([*f2p, *regressions]))
             if not targets:
                 return {"status": "test_error", "detail": "no pytest targets",
                         "passed": 0, "total": 0, "wall_seconds": round(time.monotonic() - started, 3)}
@@ -345,7 +351,8 @@ def grade_swe_dir(
                 if not test_files:
                     return {"status": "test_error", "detail": "bare test names without test_files",
                             "passed": 0, "total": 0, "wall_seconds": round(time.monotonic() - started, 3)}
-                k_expr = " or ".join(t.split("[", 1)[0] for t in targets[:30])
+                bare_targets = targets[:30] if spec.get("reverse_gold_patch") else targets
+                k_expr = " or ".join(dict.fromkeys(t.split("[", 1)[0] for t in bare_targets))
                 cmd = [py_exe, "-B", "-m", "pytest", "-q", "--tb=short",
                        "-o", "cache_dir=/tmp/oca_pytest_cache_unused", "-p", "no:cacheprovider",
                        "-k", k_expr, *test_files]
@@ -413,6 +420,15 @@ def format_swe_task_md(repo: str, instance_id: str, problem_statement: str, runn
     )
 
 
+def validate_frozen_subset(tasks) -> None:
+    manifest = ROOT / "protocol" / "swe_verified_60.json"
+    ids, _ = frozen_task_ids(manifest, "instance_ids")
+    actual = {t.id for t in tasks if t.task_dir.is_dir() and t.grader_dir.is_dir()}
+    if actual != set(ids) or len(tasks) != len(ids):
+        raise ValueError(f"Frozen SWE-Verified subset mismatch, missing={sorted(set(ids) - actual)}, "
+                         f"unexpected={sorted(actual - set(ids))}")
+
+
 def build_swe_verified_subset(
     out_dir: Path,
     venv_root: Path,
@@ -424,14 +440,14 @@ def build_swe_verified_subset(
     from datasets import load_dataset
 
     allowed_ids: set[str] | None = None
-    if protocol_file and Path(protocol_file).is_file():
-        pdoc = json.loads(Path(protocol_file).read_text(encoding="utf-8"))
-        ids = pdoc.get("instance_ids") or []
-        if ids:
-            allowed_ids = set(ids)
-            max_total = len(allowed_ids)
+    revision = None
+    if protocol_file:
+        ids, pdoc = frozen_task_ids(protocol_file, "instance_ids")
+        allowed_ids = set(ids)
+        max_total = len(allowed_ids)
+        revision = pdoc.get("dataset_revision")
 
-    ds = load_dataset("SWE-bench/SWE-bench_Verified", split="test")
+    ds = load_dataset("SWE-bench/SWE-bench_Verified", split="test", revision=revision)
     by_repo: dict[str, list[dict]] = {r: [] for r in PURE_PYTHON_SPECS}
     for row in ds:
         r = row["repo"]
@@ -533,7 +549,11 @@ def build_swe_verified_subset(
             print(f"  [OK {got}/{want}] {iid}: base={res_base['passed']}/{res_base['total']} -> gold={res_gold['passed']}/{res_gold['total']}", flush=True)
 
     accepted.sort(key=lambda r: r["id"])
-    (out_dir / "manifest.json").write_text(json.dumps({"tasks": accepted}, indent=2) + "\n", encoding="utf-8")
+    if allowed_ids is not None:
+        missing = allowed_ids - {row["id"] for row in accepted}
+        if missing:
+            raise RuntimeError(f"Frozen SWE-Verified tasks failed build or grading: {sorted(missing)}")
+    atomic_json(out_dir / "manifest.json", {"tasks": accepted, "dataset_revision": revision})
     summary = {
         "benchmark": "SWE-bench/SWE-bench_Verified (Pure-Python Zero-Docker Verified Subset)",
         "n_verified": len(accepted),
@@ -558,7 +578,14 @@ def main():
     ap.add_argument("--max-total", type=int, default=60)
     ap.add_argument("--freeze-protocol", type=Path, default=None)
     ap.add_argument("--protocol", type=Path, default=None, help="Rebuild exact frozen instance_ids from protocol JSON")
+    ap.add_argument("--check", action="store_true", help="Check that the full frozen subset is present and exit")
     args = ap.parse_args()
+    if args.check:
+        try:
+            validate_frozen_subset(load(split="swe_verified"))
+        except ValueError as exc:
+            ap.error(str(exc))
+        return
     build_swe_verified_subset(
         args.out_dir, args.venv_root, args.clone_root, args.max_total,
         freeze_protocol=args.freeze_protocol, protocol_file=args.protocol,

@@ -7,6 +7,18 @@
     "single_file_hardest_informative": 15
   },
   "n_tasks": 54,
+  "dataset_revision": "77cab9055d42ab4a5c25c89a8f937096db13558e",
+  "mirror_commits": {
+    "swesmith/andialbrecht__sqlparse.e57923b3": "d802518f3673051449163fc84fe1455448f79b3b",
+    "swesmith/bottlepy__bottle.a8dfef30": "53355d3c238579ca0a18a1b161348fdf2d8807f7",
+    "swesmith/chardet__chardet.9630f238": "37ada3f752ec88bbeae0a8fc90471d4c1a12bfb8",
+    "swesmith/google__textfsm.c31b6007": "b8d48ec31de6fcc701b3b1b2f5952831d90a8b09",
+    "swesmith/hukkin__tomli.443a0c1b": "f7058cd4848de25cbf61e27a8bf34298b8aabb81",
+    "swesmith/jd__tenacity.0d40e76f": "88214ad37db95e1adc7e780518e9656dac630ab1",
+    "swesmith/keleshev__schema.24a30457": "f8d65684043a2fab7d1959ff9bcbdec4add1657c",
+    "swesmith/luozhouyang__python-string-similarity.115acaac": "a0eb8bb2001733f14beca88ce0f2f62b314093ba",
+    "swesmith/oauthlib__oauthlib.1fd52536": "614b1348ef893b4fa90e76f56df44ee64f5d0222"
+  },
   "multifile_fraction": 0.7222,
   "swe_smith_histogram": null,
   "swe_smith_mean_pass_at_1": 0.3646,

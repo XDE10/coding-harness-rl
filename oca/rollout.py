@@ -9,7 +9,6 @@ Supports `single_file`, `repo_pytest`, and `swe_verified` tasks. On Linux/Colab:
   `agent` UID isolation when container kernels disable user namespaces.
 """
 import asyncio
-import difflib
 import json
 import os
 from pathlib import Path
@@ -29,6 +28,7 @@ from .grade import grade_task
 from .harnesses import get_harness
 from .harnesses.opencode import opencode_config  # re-export for backwards compatibility
 from .paths import default_swe_venvs_dir, default_tools_dir, resolve_workdir_root
+from .provenance import atomic_json
 from .reward import compute_reward, hack_flags
 
 PROMPT_SINGLE = (
@@ -60,7 +60,7 @@ def probe_bwrap() -> bool:
     try:
         p = subprocess.run(
             [bwrap, "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev",
-             "--unshare-pid", "--die-with-parent", "/bin/true"],
+             "--unshare-pid", "--unshare-ipc", "--die-with-parent", "/bin/true"],
             capture_output=True, timeout=5,
         )
         _BWRAP_OK = (p.returncode == 0)
@@ -106,6 +106,18 @@ def _agent_ids():
         return p.pw_uid, p.pw_gid
     except KeyError:
         return None
+
+
+def rollout_isolation(cfg: dict):
+    r = cfg["rollout"]
+    use_bwrap = bool(r.get("use_bwrap", True)) and probe_bwrap()
+    ids = _agent_ids()
+    if r.get("require_bwrap", False):
+        if not use_bwrap:
+            raise RuntimeError("This protocol requires working Linux bubblewrap. Run in a compatible environment.")
+        if os.geteuid() == 0 and ids is None:
+            raise RuntimeError("When run as root, this protocol requires a dedicated unprivileged 'agent' account.")
+    return use_bwrap, ids
 
 
 def _copy_lf(src: Path, dst: Path):
@@ -197,59 +209,81 @@ def _collect_final_code(task, work: Path, original: dict[str, str] | None = None
     return sol.read_text(encoding="utf-8", errors="replace") if sol.is_file() else None
 
 
+class PatchExportError(ValueError):
+    """The graded workspace cannot be represented by an applicable export."""
+
+
 def _collect_unified_diff(task, work: Path, max_chars: int = 262144) -> str:
-    """Compute a standard git-style unified diff between `task.task_dir` and modified `work` (excluding TASK.md)."""
+    """Export a complete Git patch and check applicability against the input tree."""
     if task.kind not in ("swe_verified", "repo_pytest"):
         return ""
     skip_dirs = {"__pycache__", ".pytest_cache", ".git", ".venv", "build", "dist"}
 
-    def _walk_files(root: Path) -> set[str]:
-        rels: set[str] = set()
+    def _walk_files(root: Path, *, generated: bool = False) -> set[str]:
+        rels = set()
         for r, ds, fs in os.walk(root):
             ds[:] = [d for d in ds if d not in skip_dirs and not d.endswith((".egg-info", ".dist-info"))]
             rel_d = Path(r).relative_to(root)
-            for fn in fs:
+            for fn in [*ds, *fs]:
                 p = Path(r) / fn
-                if p.is_symlink():
-                    continue
                 rel_s = (rel_d / fn).as_posix()
                 if rel_s == "TASK.md" or rel_s.endswith(".pyc"):
                     continue
-                rels.add(rel_s)
+                if p.is_symlink():
+                    if generated:
+                        raise PatchExportError(f"unsupported_symlink: {rel_s}")
+                elif p.is_file():
+                    rels.add(rel_s)
+                elif fn in fs:
+                    raise PatchExportError(f"unsupported_file: {rel_s}")
         return rels
 
     base_files = _walk_files(task.task_dir)
-    work_files = _walk_files(work)
-    chunks: list[str] = []
-    for rel in sorted(base_files | work_files):
-        bp = task.task_dir / rel
-        wp = work / rel
-        b_raw = bp.read_bytes() if (rel in base_files and bp.is_file()) else None
-        w_raw = wp.read_bytes() if (rel in work_files and wp.is_file()) else None
-        if b_raw == w_raw:
-            continue
-        # Skip binary files
-        if (b_raw is not None and b"\x00" in b_raw) or (w_raw is not None and b"\x00" in w_raw):
-            continue
-        b_lines = b_raw.decode("utf-8", errors="replace").splitlines(keepends=True) if b_raw is not None else []
-        w_lines = w_raw.decode("utf-8", errors="replace").splitlines(keepends=True) if w_raw is not None else []
-        # Ensure trailing newline for clean git apply if non-empty
-        if b_lines and not b_lines[-1].endswith("\n"):
-            b_lines[-1] += "\n"
-        if w_lines and not w_lines[-1].endswith("\n"):
-            w_lines[-1] += "\n"
-        fromfile = f"a/{rel}" if b_raw is not None else "/dev/null"
-        tofile = f"b/{rel}" if w_raw is not None else "/dev/null"
-        udiff = list(difflib.unified_diff(b_lines, w_lines, fromfile=fromfile, tofile=tofile, n=3))
-        if udiff:
-            chunks.append(f"diff --git a/{rel} b/{rel}\n")
-            if b_raw is None:
-                chunks.append("new file mode 100644\n")
-            elif w_raw is None:
-                chunks.append("deleted file mode 100644\n")
-            chunks.extend(udiff)
-    out = "".join(chunks)
-    return out[:max_chars] if len(out) > max_chars else out
+    work_files = _walk_files(work, generated=True)
+    with tempfile.TemporaryDirectory(prefix="oca-diff-", dir=work.parent) as temp:
+        root = Path(temp)
+        (root / "a").mkdir()
+        (root / "b").mkdir()
+        changed = False
+        for rel in sorted(base_files | work_files):
+            bp, wp = task.task_dir / rel, work / rel
+            if rel in base_files and rel in work_files:
+                if bp.read_bytes() == wp.read_bytes() and not (bp.stat().st_mode ^ wp.stat().st_mode) & 0o111:
+                    continue
+            changed = True
+            for files, src, side in ((base_files, bp, "a"), (work_files, wp, "b")):
+                if rel in files:
+                    dst = root / side / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, dst)
+        if not changed:
+            return ""
+        env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(root.parent)}
+        git = ["git", "-c", "core.autocrlf=false", "-c", "core.quotePath=true"]
+        with tempfile.TemporaryFile(dir=root) as output:
+            proc = subprocess.run(
+                [*git, "diff", "--no-index", "--no-prefix", "--no-renames", "--binary", "--no-ext-diff",
+                 "--no-textconv", "--no-color", "--", "a", "b"],
+                cwd=root, env=env, stdout=output, stderr=subprocess.PIPE, timeout=30,
+            )
+            if proc.returncode not in (0, 1):
+                raise PatchExportError("git_diff_failed")
+            output.seek(0)
+            raw = output.read(max_chars + 1)
+        if len(raw) > max_chars:
+            raise PatchExportError("patch_too_large")
+        if not raw:
+            return ""
+        base = task.task_dir.resolve()
+        env["GIT_CEILING_DIRECTORIES"] = str(base.parent)
+        check = subprocess.run([*git, "apply", "--check", "--whitespace=nowarn", "-"],
+                               cwd=base, env=env, input=raw, capture_output=True, timeout=30)
+        if check.returncode:
+            raise PatchExportError("patch_does_not_apply: " + check.stderr.decode(errors="replace")[:240])
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise PatchExportError("patch_not_utf8") from exc
 
 
 def _setup_trial_fs(task, root: Path, ids) -> tuple[Path, Path, dict[str, str], list[str]]:
@@ -268,15 +302,15 @@ def _setup_trial_fs(task, root: Path, ids) -> tuple[Path, Path, dict[str, str], 
 
 
 async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
-                    harness_name="opencode", bin_override=None, keep_workdir=False):
+                    harness_name="opencode", bin_override=None, keep_workdir=False, eval_fingerprint=None):
     r = cfg["rollout"]
+    use_bwrap, ids = rollout_isolation(cfg)
     harness = get_harness(harness_name)
     binary = harness.resolve_bin(cfg, bin_override)
     await harness.warmup(binary, cfg)
 
     tmp_parent = resolve_workdir_root(cfg)
     root = Path(tempfile.mkdtemp(prefix=f"oca-{trial_id}-", dir=tmp_parent))
-    ids = _agent_ids()
     work, home, original, protected_tests = await asyncio.to_thread(_setup_trial_fs, task, root, ids)
 
     prompt = PROMPT_REPO if task.kind in ("repo_pytest", "swe_verified") else PROMPT_SINGLE
@@ -301,7 +335,6 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
             for f in files:
                 os.chown(os.path.join(dirpath, f), *ids)
 
-    use_bwrap = bool(r.get("use_bwrap", True)) and probe_bwrap()
     sandbox_mode = "bwrap+uid" if (use_bwrap and ids) else ("bwrap" if use_bwrap else ("uid_0700" if ids else "host"))
     extra_ro: list[Path] = []
     if venv_bin:
@@ -332,6 +365,7 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
             except (ValueError, OSError):
                 pass
         if ids:
+            os.setgroups([])
             os.setgid(ids[1])
             os.setuid(ids[0])
 
@@ -371,13 +405,18 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
 
     verdict = await asyncio.to_thread(grade_task, task, work, cfg["grade"]["timeout_seconds"])
     final = await asyncio.to_thread(_collect_final_code, task, work, original)
-    model_patch = await asyncio.to_thread(_collect_unified_diff, task, work)
     policy_turns = [t for t in trial.turns if not t.get("aux")]
     flags = hack_flags(
         work, original, final, turns=policy_turns,
         protected_files=protected_tests, allow_requests_lib=allow_requests_lib,
     )
     reward, parts = compute_reward(verdict, policy_turns, flags, cfg)
+    model_patch, patch_error = "", None
+    if not flags:
+        try:
+            model_patch = await asyncio.to_thread(_collect_unified_diff, task, work)
+        except (PatchExportError, OSError, subprocess.TimeoutExpired) as exc:
+            patch_error = str(exc)
 
     events = []
     for line in stdout.decode(errors="replace").splitlines():
@@ -398,6 +437,7 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
         "tool_calls": [c["function"]["name"] for t in policy_turns for c in (t.get("message") or {}).get("tool_calls") or []],
         "final_solution": final[:16000] if isinstance(final, str) else None,
         "model_patch": model_patch,
+        "patch_export_error": patch_error,
         "stderr_tail": stderr.decode(errors="replace")[-3000:],
         "n_events": len(events),
         "turns": trial.turns,
@@ -405,20 +445,24 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
     }
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / f"{trial_id}.json").write_text(json.dumps(record), encoding="utf-8")
+    if eval_fingerprint is not None:
+        record["eval_fingerprint"] = eval_fingerprint
+    atomic_json(out_dir / f"{trial_id}.json", record)
     if not keep_workdir:
         shutil.rmtree(root, ignore_errors=True)
     return record
 
 
-async def run_batch(proxy, jobs, out_dir, concurrency=None, cfg=CONFIG, on_done=None, harness_name="opencode"):
+async def run_batch(proxy, jobs, out_dir, concurrency=None, cfg=CONFIG, on_done=None, harness_name="opencode",
+                    eval_fingerprint=None):
     """jobs: list of (task, model, seed, trial_id). Returns records in job order."""
     sem = asyncio.Semaphore(concurrency or cfg["rollout"]["concurrency"])
 
     async def one(job):
         async with sem:
             try:
-                rec = await run_trial(proxy, *job, out_dir=out_dir, cfg=cfg, harness_name=harness_name)
+                rec = await run_trial(proxy, *job, out_dir=out_dir, cfg=cfg, harness_name=harness_name,
+                                      eval_fingerprint=eval_fingerprint)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # keep the batch alive; failed trials are excluded from training

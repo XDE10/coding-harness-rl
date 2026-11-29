@@ -12,6 +12,9 @@ if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
 fi
 
 echo "[verify] Using Python: $($PYTHON_BIN --version)"
+if [ "${OCA_REQUIRE_TORCH:-0}" = "1" ]; then
+  "$PYTHON_BIN" -c 'import torch'
+fi
 echo "[verify] 1/2 Running unit tests..."
 "$PYTHON_BIN" -m unittest discover -s tests -v
 

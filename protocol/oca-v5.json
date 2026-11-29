@@ -2,6 +2,7 @@
   "id": "oca-v5",
   "model": {
     "id": "Qwen/Qwen3.5-9B",
+    "revision": "c202236235762e1c871ad0ccb60c8ee5ba337b9a",
     "local_path": "",
     "served_name": "qwen35-9b",
     "tool_call_parser": "qwen3_coder"
@@ -21,7 +22,8 @@
     }
   },
   "pi": {
-    "package": "@earendil-works/pi-coding-agent",
+    "package": "@mariozechner/pi-coding-agent",
+    "version": "0.73.1",
     "bin": "",
     "tools": "read,write,edit,bash"
   },
@@ -37,7 +39,8 @@
     "concurrency": 48,
     "workdir_root": "",
     "safe_intercept": true,
-    "use_bwrap": true
+    "use_bwrap": true,
+    "require_bwrap": true
   },
   "grade": {
     "timeout_seconds": 60
