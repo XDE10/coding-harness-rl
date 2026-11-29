@@ -1,10 +1,10 @@
-# AGENTS.md — AI Coding Agent Guide for `opencode-harness-adapter`
+# AGENTS.md — AI Coding Agent Guide for Coding Harness RL
 
 This file helps external AI coding agents (Claude Code, Codex, Kiro CLI, OpenCode, Cursor, Antigravity, etc.) quickly understand, install, verify, deploy, train, evaluate, and safely modify this repository.
 
 ## 1. Project Purpose
 
-`opencode-harness-adapter` is a **single-GPU colocated Agentic RL** framework (`Qwen/Qwen3.5-9B`, 248-module LoRA `r=32`, non-thinking mode) for adapting open-weight models to operate **unmodified terminal coding harnesses** (`opencode` 2.2.7, `pi` 0.73.1, and zero-shot OOD `mini-swe-agent` v2) without requiring multi-GPU clusters or Docker during RL rollouts.
+Coding Harness RL is a **single-GPU colocated Agentic RL** framework (`Qwen/Qwen3.5-9B`, 248-module LoRA `r=32`, non-thinking mode) for adapting open-weight models to operate **unmodified terminal coding harnesses** (`opencode` 2.2.7, `pi` 0.73.1, and zero-shot OOD `mini-swe-agent` v2) without requiring multi-GPU clusters or Docker during RL rollouts.
 
 - **Pretrained V5 LoRA weights**: `XDE10/Qwen3.5-9B-Harness-Adapters-v5` on HuggingFace (recommended balanced default: `adapters/soup_v5_pi_qr_svd`).
 - **Frozen V5 protocol**: `protocol/oca-v5.json`, `protocol/screen_v5_multifile.json` (54-task train pool), `protocol/swe_verified_60.json` (60-task pure-Python SWE-bench_Verified manifest).

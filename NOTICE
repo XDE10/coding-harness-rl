@@ -1,4 +1,4 @@
-OpenCode Harness Adapter
+Coding Harness RL
 
 colab/trl_reward.py includes an adaptation of the tool_efficiency function
 from Hugging Face TRL, examples/async_grpo_harbor/async_grpo_harbor.py,

@@ -1,10 +1,10 @@
 <div align="center">
 
-# OpenCode & Pi Harness Adapter
+# Coding Harness RL
 
 [English](README.md) | **简体中文**
 
-[![CI](https://github.com/XDE10/opencode-harness-adapter/actions/workflows/ci.yml/badge.svg)](https://github.com/XDE10/opencode-harness-adapter/actions/workflows/ci.yml)
+[![CI](https://github.com/XDE10/coding-harness-rl/actions/workflows/ci.yml/badge.svg)](https://github.com/XDE10/coding-harness-rl/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![HuggingFace](https://img.shields.io/badge/%F0%9F%A4%97%20Weights-Qwen3.5--9B--V5-yellow)](https://huggingface.co/XDE10/Qwen3.5-9B-Harness-Adapters-v5)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
@@ -85,8 +85,8 @@ flowchart LR
 ### 1. 本地 CPU 一键验证（Windows Git Bash / macOS / Linux）
 
 ```bash
-git clone https://github.com/XDE10/opencode-harness-adapter.git
-cd opencode-harness-adapter
+git clone https://github.com/XDE10/coding-harness-rl.git
+cd coding-harness-rl
 pip install -e .
 
 # 一键运行全部 28 项单元测试 + 10 项防奖励作弊攻防回归（约 5 秒，无需 GPU）
@@ -144,7 +144,7 @@ python -u -m oca.merge --method qr_svd \
 ## 目录结构
 
 ```text
-opencode-harness-adapter/
+coding-harness-rl/
 ├── README.md                   # 英文文档
 ├── README_ZH.md                # 简体中文文档（当前页）
 ├── AGENTS.md                   # 面向外部 AI Agent 的快速接手与部署指南

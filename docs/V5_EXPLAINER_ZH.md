@@ -1,7 +1,7 @@
-# OpenCode & Pi Harness Adapter (V5) —— 完整中文技术报告与零基础全流程解析
+# Coding Harness RL (V5) —— 完整中文技术报告与零基础全流程解析
 
 > **版本**：V5 Final（全部训练、5 大盲测基准、同工具 Soup 对照、248 模块激活正交探针、11,220 场轨迹审计 100% 零报错完结）  
-> **代码仓库**：[XDE10/opencode-harness-adapter](https://github.com/XDE10/opencode-harness-adapter)（默认分支 `main`）  
+> **代码仓库**：[XDE10/coding-harness-rl](https://github.com/XDE10/coding-harness-rl)（默认分支 `main`）<br>
 > **权重发布**：[HuggingFace · `XDE10/Qwen3.5-9B-Harness-Adapters-v5`](https://huggingface.co/XDE10/Qwen3.5-9B-Harness-Adapters-v5)（8 套精选 LoRA 权重 + 4 张图解 + 全量原始 JSON）  
 > **英文技术报告**：[docs/V5_REPORT_EN.md](V5_REPORT_EN.md)
 

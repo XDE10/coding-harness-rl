@@ -1,8 +1,8 @@
-# OpenCode & Pi Harness Adapter (V5): Full Technical Report
+# Coding Harness RL (V5) — Full Technical Report
 
 **Single-GPU Colocated Agentic RL, Multi-Harness Zero-Shot Transfer, Mechanistic GSPO Prefix-Shattering, and 248-Module Weight-vs-Activation Merging Science on Qwen3.5-9B**
 
-- **Codebase**: [XDE10/opencode-harness-adapter](https://github.com/XDE10/opencode-harness-adapter) (`main`)
+- **Codebase**: [XDE10/coding-harness-rl](https://github.com/XDE10/coding-harness-rl) (`main`)
 - **HuggingFace Weights & Artifacts**: [`XDE10/Qwen3.5-9B-Harness-Adapters-v5`](https://huggingface.co/XDE10/Qwen3.5-9B-Harness-Adapters-v5) (8 curated LoRA adapters, 4 Retina explainers, full JSON evaluation & audit suites)
 - **Chinese Visual Explainer**: [docs/V5_EXPLAINER_ZH.md](V5_EXPLAINER_ZH.md)
 

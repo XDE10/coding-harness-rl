@@ -1,10 +1,10 @@
 <div align="center">
 
-# OpenCode & Pi Harness Adapter
+# Coding Harness RL
 
 **English** | [简体中文](README_ZH.md)
 
-[![CI](https://github.com/XDE10/opencode-harness-adapter/actions/workflows/ci.yml/badge.svg)](https://github.com/XDE10/opencode-harness-adapter/actions/workflows/ci.yml)
+[![CI](https://github.com/XDE10/coding-harness-rl/actions/workflows/ci.yml/badge.svg)](https://github.com/XDE10/coding-harness-rl/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![HuggingFace](https://img.shields.io/badge/%F0%9F%A4%97%20Weights-Qwen3.5--9B--V5-yellow)](https://huggingface.co/XDE10/Qwen3.5-9B-Harness-Adapters-v5)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
@@ -85,8 +85,8 @@ flowchart LR
 ### 1. Local CPU Verification (Windows Git Bash / macOS / Linux)
 
 ```bash
-git clone https://github.com/XDE10/opencode-harness-adapter.git
-cd opencode-harness-adapter
+git clone https://github.com/XDE10/coding-harness-rl.git
+cd coding-harness-rl
 pip install -e .
 
 # Run all 28 unit tests + 10-attack adversarial anti-hack suite (~5s, no GPU needed)
@@ -146,7 +146,7 @@ All runtime paths are portable and configurable via environment variables (no ha
 ## Repository Layout
 
 ```text
-opencode-harness-adapter/
+coding-harness-rl/
 ├── README.md                   # English documentation (you are here)
 ├── README_ZH.md                # Simplified Chinese documentation
 ├── AGENTS.md                   # Machine-readable guide for AI coding agents
