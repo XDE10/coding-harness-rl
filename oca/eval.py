@@ -757,7 +757,10 @@ def _run_eval(args, ap):
     incomplete_file = args.out_dir / "eval_report_incomplete.json"
     report["manifest_fingerprint"] = fingerprint(manifest)
     if base_missing or any(c["missing_or_errored_trials"] for c in report["comparisons"].values()):
+        report["base_summary"].pop("pass_at_1_ci95")
         for comp in report["comparisons"].values():
+            comp["base"].pop("pass_at_1_ci95")
+            comp["lora"].pop("pass_at_1_ci95")
             for field in ("delta_pass_at_1_ci95_pp", "task_level_permutation_p",
                           "trial_level_mcnemar_p_exploratory"):
                 comp.pop(field)
