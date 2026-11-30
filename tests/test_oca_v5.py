@@ -737,6 +737,14 @@ class TestOcaV5(unittest.TestCase):
                 with patch("oca.paths.shutil.which", return_value=None):
                     self.assertEqual(resolve_tool_bin("pi", "pi", {"pi": {"bin": ""}}, "PI_BIN"), str(custom_pi))
 
+    def test_gpu_setup_refuses_root_before_registry_installs(self):
+        script = (Path(__file__).resolve().parents[1] / "scripts" / "setup_gpu.sh").read_text(encoding="utf-8")
+        guard_at = script.index("if (( EUID == 0 )); then")
+        refusal_at = script.index("Refusing to install registry packages as root", guard_at)
+        exit_at = script.index("exit 1", refusal_at)
+        for install_command in ('python3 -m pip install', 'npm install'):
+            self.assertLess(exit_at, script.index(install_command))
+
     def test_mini_swe_version_probe_and_ephemeral_proxy_port(self):
         from aiohttp import ClientSession
         from oca.provenance import _NON_EXEC_MODULES, _probe_harness_version, tree_fingerprint
