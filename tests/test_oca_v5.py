@@ -303,6 +303,52 @@ class TestOcaV5(unittest.TestCase):
         self.assertAlmostEqual(adj["b"], 0.06, places=5)
         self.assertAlmostEqual(adj["c"], 0.4, places=5)
 
+    def test_swe_verified_instance_paths_require_safe_frozen_ids(self):
+        from oca.benchmarks.swe_verified import _load_swe_build_protocol, _safe_swe_instance_dir
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tasks_root = root / "tasks"
+            tasks_root.mkdir()
+            safe_id = "django__django-15987"
+            self.assertEqual(_safe_swe_instance_dir(tasks_root, safe_id), tasks_root / safe_id)
+
+            unsafe_ids = (
+                "", ".", "..", "../escape", "nested/name", r"nested\name",
+                "/tmp/escape", r"C:escape", r"C:\escape", r"\\server\share",
+                "line\nbreak", "x" * 129,
+            )
+            for unsafe_id in unsafe_ids:
+                with self.subTest(instance_id=unsafe_id):
+                    with self.assertRaisesRegex(ValueError, "unsafe SWE instance_id"):
+                        _safe_swe_instance_dir(tasks_root, unsafe_id)
+
+            outside = root / "outside"
+            outside.mkdir()
+            symlink_id = "django__django-16032"
+            try:
+                (tasks_root / symlink_id).symlink_to(outside, target_is_directory=True)
+            except (NotImplementedError, OSError):
+                pass
+            else:
+                with self.assertRaisesRegex(ValueError, "SWE instance path"):
+                    _safe_swe_instance_dir(tasks_root, symlink_id)
+
+            protocol = root / "protocol.json"
+            protocol.write_text(json.dumps({
+                "instance_ids": [safe_id],
+                "dataset_revision": "78f471bf655a3137b2e8a75af1501690ec009ec3",
+            }), encoding="utf-8")
+            self.assertEqual(
+                _load_swe_build_protocol(protocol),
+                ({safe_id}, "78f471bf655a3137b2e8a75af1501690ec009ec3"),
+            )
+            with self.assertRaisesRegex(ValueError, "require a frozen protocol"):
+                _load_swe_build_protocol(None)
+            protocol.write_text(json.dumps({"instance_ids": [safe_id]}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "must pin dataset_revision"):
+                _load_swe_build_protocol(protocol)
+
     def test_infra_profiler_and_svg(self):
         with tempfile.TemporaryDirectory(prefix="oca-prof-") as tmp:
             p = Path(tmp)

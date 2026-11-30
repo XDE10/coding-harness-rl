@@ -17,7 +17,7 @@ import argparse
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import subprocess
@@ -25,6 +25,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import unicodedata
 
 from .. import CONFIG, ROOT
 from ..grade import _limits, _parse_pytest_counts, _safe_copy_tree
@@ -37,9 +38,11 @@ SWE_DEFAULT_WALL_TIMEOUT = 90
 SWE_DEFAULT_CPU_LIMIT = 90
 SMITH_DEFAULT_WALL_TIMEOUT = 60
 SMITH_DEFAULT_CPU_LIMIT = 60
+SWE_VERIFIED_FROZEN_PROTOCOL = ROOT / "protocol" / "swe_verified_60.json"
 
 _PROTECTED_SWE_CONFIG_BASENAMES = frozenset({"conftest.py", "pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml"})
 _PROTECTED_SWE_EXACT_PATHS = frozenset({"tests/runtests.py", "runtests.py"})
+_SWE_INSTANCE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
 
 def _is_test_tree_path(norm: str) -> bool:
@@ -564,9 +567,52 @@ def format_swe_task_md(repo: str, instance_id: str, problem_statement: str, runn
     )
 
 
+def _validate_swe_instance_id(instance_id: object) -> str:
+    """Return a short, portable basename suitable for one SWE task directory."""
+    if not isinstance(instance_id, str) or not instance_id or len(instance_id) > 128:
+        raise ValueError(f"unsafe SWE instance_id: {instance_id!r}")
+    windows_path = PureWindowsPath(instance_id)
+    if (
+        instance_id in {".", ".."}
+        or "/" in instance_id
+        or "\\" in instance_id
+        or windows_path.drive
+        or windows_path.root
+        or instance_id.endswith(".")
+        or any(unicodedata.category(char) == "Cc" for char in instance_id)
+        or _SWE_INSTANCE_ID_RE.fullmatch(instance_id) is None
+    ):
+        raise ValueError(f"unsafe SWE instance_id: {instance_id!r}")
+    return instance_id
+
+
+def _load_swe_build_protocol(protocol_file: Path | None) -> tuple[set[str], str]:
+    """Load safe task IDs and an immutable dataset revision from a frozen protocol."""
+    if protocol_file is None:
+        raise ValueError("SWE-Verified builds require a frozen protocol file")
+    ids, pdoc = frozen_task_ids(Path(protocol_file), "instance_ids")
+    revision = pdoc.get("dataset_revision")
+    if not isinstance(revision, str) or re.fullmatch(r"[0-9a-fA-F]{40}", revision) is None:
+        raise ValueError(f"{protocol_file} must pin dataset_revision to a 40-character commit SHA")
+    return {_validate_swe_instance_id(instance_id) for instance_id in ids}, revision
+
+
+def _safe_swe_instance_dir(root: Path, instance_id: object) -> Path:
+    """Resolve one validated instance directory and require it to be an exact child of root."""
+    safe_id = _validate_swe_instance_id(instance_id)
+    resolved_root = Path(root).resolve()
+    destination = (resolved_root / safe_id).resolve()
+    try:
+        destination.relative_to(resolved_root)
+    except ValueError as exc:
+        raise ValueError(f"SWE instance path escapes {resolved_root}: {instance_id!r}") from exc
+    if destination.parent != resolved_root or destination.name != safe_id:
+        raise ValueError(f"SWE instance path is not a direct child of {resolved_root}: {instance_id!r}")
+    return destination
+
+
 def validate_frozen_subset(tasks) -> None:
-    manifest = ROOT / "protocol" / "swe_verified_60.json"
-    ids, _ = frozen_task_ids(manifest, "instance_ids")
+    ids, _ = frozen_task_ids(SWE_VERIFIED_FROZEN_PROTOCOL, "instance_ids")
     actual = {t.id for t in tasks if t.task_dir.is_dir() and t.grader_dir.is_dir()}
     if actual != set(ids) or len(tasks) != len(ids):
         raise ValueError(f"Frozen SWE-Verified subset mismatch, missing={sorted(set(ids) - actual)}, "
@@ -579,32 +625,36 @@ def build_swe_verified_subset(
     clone_root: Path,
     max_total: int = 60,
     freeze_protocol: Path | None = None,
-    protocol_file: Path | None = None,
+    protocol_file: Path | None = SWE_VERIFIED_FROZEN_PROTOCOL,
 ) -> dict:
     from datasets import load_dataset
 
-    allowed_ids: set[str] | None = None
-    revision = None
-    if protocol_file:
-        ids, pdoc = frozen_task_ids(protocol_file, "instance_ids")
-        allowed_ids = set(ids)
-        max_total = len(allowed_ids)
-        revision = pdoc.get("dataset_revision")
+    allowed_ids, revision = _load_swe_build_protocol(protocol_file)
+    max_total = len(allowed_ids)
 
     ds = load_dataset("SWE-bench/SWE-bench_Verified", split="test", revision=revision)
     by_repo: dict[str, list[dict]] = {r: [] for r in PURE_PYTHON_SPECS}
     for row in ds:
         r = row["repo"]
-        if r in by_repo and (allowed_ids is None or row["instance_id"] in allowed_ids):
-            by_repo[r].append(dict(row))
+        iid = _validate_swe_instance_id(row["instance_id"])
+        if r in by_repo and iid in allowed_ids:
+            candidate = dict(row)
+            candidate["instance_id"] = iid
+            by_repo[r].append(candidate)
 
     out_dir.mkdir(parents=True, exist_ok=True)
+    resolved_out = out_dir.resolve()
+    tasks_root = resolved_out / "tasks"
+    grader_root = resolved_out / "grader"
+    for output_root in (tasks_root, grader_root):
+        if output_root.resolve() != output_root:
+            raise ValueError(f"SWE output root must not be a symlink: {output_root}")
     accepted: list[dict] = []
 
     for repo, spec in PURE_PYTHON_SPECS.items():
         if len(accepted) >= max_total:
             break
-        want = len(by_repo[repo]) if allowed_ids is not None else min(spec["target_count"], max_total - len(accepted))
+        want = len(by_repo[repo])
         # Prefer newer issues first (best Python 3.11 compatibility & modern APIs)
         candidates = sorted(by_repo[repo], key=lambda x: x["instance_id"], reverse=True)
         if not candidates:
@@ -618,8 +668,8 @@ def build_swe_verified_subset(
             if got >= want:
                 break
             iid = row["instance_id"]
-            tdir = out_dir / "tasks" / iid
-            gdir = out_dir / "grader" / iid
+            tdir = _safe_swe_instance_dir(tasks_root, iid)
+            gdir = _safe_swe_instance_dir(grader_root, iid)
             f2p = parse_swe_test_list(row.get("FAIL_TO_PASS"))
             p2p = parse_swe_test_list(row.get("PASS_TO_PASS"))
             if not f2p:
@@ -702,14 +752,14 @@ def build_swe_verified_subset(
             print(f"  [OK {got}/{want}] {iid}: base={res_base['passed']}/{res_base['total']} -> gold={res_gold['passed']}/{res_gold['total']}", flush=True)
 
     accepted.sort(key=lambda r: r["id"])
-    if allowed_ids is not None:
-        missing = allowed_ids - {row["id"] for row in accepted}
-        if missing:
-            raise RuntimeError(f"Frozen SWE-Verified tasks failed build or grading: {sorted(missing)}")
+    missing = allowed_ids - {row["id"] for row in accepted}
+    if missing:
+        raise RuntimeError(f"Frozen SWE-Verified tasks failed build or grading: {sorted(missing)}")
     atomic_json(out_dir / "manifest.json", {"tasks": accepted, "dataset_revision": revision})
     summary = {
         "benchmark": "SWE-bench/SWE-bench_Verified (Pure-Python Zero-Docker Verified Subset)",
         "n_verified": len(accepted),
+        "dataset_revision": revision,
         "by_repo": {r: sum(1 for a in accepted if a["repo"] == r) for r in PURE_PYTHON_SPECS},
         "instance_ids": [a["id"] for a in accepted],
     }
@@ -730,7 +780,8 @@ def main():
     ap.add_argument("--clone-root", type=Path, default=default_swe_mirrors_dir())
     ap.add_argument("--max-total", type=int, default=60)
     ap.add_argument("--freeze-protocol", type=Path, default=None)
-    ap.add_argument("--protocol", type=Path, default=None, help="Rebuild exact frozen instance_ids from protocol JSON")
+    ap.add_argument("--protocol", type=Path, default=SWE_VERIFIED_FROZEN_PROTOCOL,
+                    help="Rebuild exact frozen instance_ids and dataset revision from protocol JSON")
     ap.add_argument("--check", action="store_true", help="Check that the full frozen subset is present and exit")
     args = ap.parse_args()
     if args.check:
