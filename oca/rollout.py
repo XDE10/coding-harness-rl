@@ -1332,7 +1332,10 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
         "stderr_truncated": stderr_capture["truncated"],
         "capture_ok": all(t.get("capture_ok") for t in policy_turns) and bool(policy_turns),
         "tool_calls": [c["function"]["name"] for t in policy_turns for c in (t.get("message") or {}).get("tool_calls") or []],
-        "final_solution": final[:16000] if isinstance(final, str) else None,
+        "final_solution": final if task.kind == "single_file" else (
+            final[:16000] if isinstance(final, str) else None
+        ),
+        "final_solution_complete": task.kind == "single_file",
         "model_patch": model_patch,
         "patch_export_error": patch_error,
         "stripped_diagnostic_tests": stripped_diagnostic_tests,

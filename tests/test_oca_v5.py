@@ -1228,6 +1228,17 @@ class TestOcaV5(unittest.TestCase):
                 mock_ver.assert_called_once_with("mini-swe-agent")
                 mock_run.assert_not_called()
 
+        with tempfile.TemporaryDirectory() as td_bin:
+            fake_mini = Path(td_bin) / "mini"
+            fake_mini.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            with patch("oca.provenance.version") as mock_ver, \
+                 patch("oca.provenance.subprocess.run") as mock_run:
+                mock_run.return_value.returncode = 1
+                with self.assertRaisesRegex(ValueError, "using launcher"):
+                    _probe_harness_version("mini_swe", str(fake_mini))
+                mock_ver.assert_not_called()
+                self.assertEqual(mock_run.call_args.args[0][:2], ["/usr/bin/env", "python3"])
+
         with tempfile.TemporaryDirectory() as td:
             pkg = Path(td)
             (pkg / "eval.py").write_text("x = 1\n", encoding="utf-8")
@@ -1473,7 +1484,14 @@ class TestOcaV5(unittest.TestCase):
                  {**cfg, "base_model_name_or_path": "meta-llama/Llama-3-8B"}],
                 [sd1, sd1],
             )
-        # Equivalent sanitized local path vs HF id is accepted
+        for second_path in ("/cache/other-checkpoint", "/another-cache/qwen35-9b"):
+            with self.assertRaisesRegex(ValueError, "Incompatible base models"):
+                _validate_lora_adapters(
+                    [{**cfg, "base_model_name_or_path": "/cache/models/qwen35-9b"},
+                     {**cfg, "base_model_name_or_path": second_path}],
+                    [sd1, sd1],
+                )
+        # The project's local cache path is compatible with its published HF model ID.
         self.assertEqual(
             _validate_lora_adapters(
                 [{**cfg, "base_model_name_or_path": "Qwen/Qwen3.5-9B"},
@@ -1610,11 +1628,71 @@ class TestOcaV5(unittest.TestCase):
                     ev.run_eval(_mk_args(lora_out, base_dir=base_out, lora=[f"soup={adapter_a}"],
                                          concurrency=4, allow_mixed=False), ap)
 
+                # A partial adapter comparison withholds formal statistics and invalidates the prior report.
+                picked = json.loads((lora_out / "eval_report.json").read_text(encoding="utf-8"))
+                good = {"task_id": fake_task.id, "seed": 101, "grade": {"status": "pass"}}
+                bad = {**good, "grade_infra_error": True}
+                with patch.object(ev, "eval_arm", side_effect=[[good], [bad]]):
+                    with self.assertRaisesRegex(SystemExit, "Evaluation incomplete"):
+                        ev.run_eval(_mk_args(lora_out, base_dir=base_out, lora=[f"soup={adapter_a}"],
+                                             concurrency=4, allow_mixed=True), ap)
+                incomplete_path = lora_out / "eval_report_incomplete.json"
+                partial = json.loads(incomplete_path.read_text(encoding="utf-8"))
+                self.assertTrue(partial["incomplete"])
+                self.assertFalse((lora_out / "eval_report.json").exists())
+                comparison = partial["comparisons"]["soup"]
+                self.assertEqual(comparison["missing_or_errored_trials"], 1)
+                for field in ("delta_pass_at_1_ci95_pp", "task_level_permutation_p",
+                              "holm_bonferroni_p_adj"):
+                    self.assertIn(field, picked["comparisons"]["soup"])
+                    self.assertNotIn(field, comparison)
+                ev.run_eval(_mk_args(lora_out, base_dir=base_out, lora=[f"soup={adapter_a}"],
+                                     concurrency=4, allow_mixed=True), ap)
+                self.assertTrue((lora_out / "eval_report.json").is_file())
+                self.assertFalse(incomplete_path.exists())
+
                 # 8. Same-name adapter weight swap inside existing out_dir is rejected
                 (adapter_a / "adapter_model.safetensors").write_bytes(b"weights-v2-swapped")
                 with self.assertRaisesRegex(ValueError, "different adapter plan"):
                     ev.run_eval(_mk_args(lora_out, base_dir=base_out, lora=[f"soup={adapter_a}"],
                                          concurrency=4, allow_mixed=True), ap)
+
+    def test_eval_cli_rejects_invalid_paths_and_concurrency_before_locking(self):
+        from oca.eval import main
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            out = base / "nested"
+            for extra in (["--base-dir", str(base)], ["--concurrency", "0"]):
+                with patch("sys.argv", ["oca.eval", "--out-dir", str(out), *extra]), \
+                     patch("oca.provenance.output_lock") as lock:
+                    with self.assertRaises(SystemExit) as exc:
+                        main()
+                    self.assertEqual(exc.exception.code, 2)
+                    lock.assert_not_called()
+                    self.assertFalse(out.exists())
+
+    def test_eval_single_file_regrade_preserves_long_source(self):
+        from types import SimpleNamespace
+        from oca.eval import _regrade_persisted_trial
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            task = SimpleNamespace(kind="single_file", grader_dir=root)
+            source = "# " + ("x" * 16000) + "\ndef answer(): return 42\n"
+            record = {"final_solution": source, "final_solution_complete": True}
+            cfg = {"grade": {"timeout_seconds": 3}, "reward": {}}
+            with patch("oca.grade.grade_source", return_value={"status": "pass"}) as grade, \
+                 patch("oca.reward.compute_reward", return_value=(1.0, {})):
+                path = root / "trial.json"
+                result = _regrade_persisted_trial(path, record, task, cfg)
+                grade.assert_called_once_with(root, source, timeout=3)
+                self.assertEqual(result["grade"]["status"], "pass")
+                grade.reset_mock()
+                legacy = _regrade_persisted_trial(path, {"final_solution": source[:16000]}, task, cfg)
+                grade.assert_not_called()
+                self.assertTrue(legacy["persisted_artifact_incomplete"])
+                self.assertTrue(legacy["grade_infra_error"])
 
     def test_eval_grader_infra_regrade_and_compare_arms_exclusion(self):
         from types import SimpleNamespace

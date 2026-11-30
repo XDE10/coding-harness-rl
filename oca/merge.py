@@ -48,9 +48,16 @@ def _validate_lora_adapters(cfgs: list[dict], sds: list[dict]) -> list[str]:
         r = int(cfg.get("r", 0))
         if r <= 0:
             raise ValueError(f"Adapter #{idx} has invalid LoRA rank: {cfg.get('r')!r}")
-        bm = _sanitize_adapter_config(cfg).get("base_model_name_or_path")
+        bm = cfg.get("base_model_name_or_path")
         if bm:
             base_models.add(bm)
+    # Retain compatibility with this project's local Qwen cache and published HF adapter configs.
+    # Distinct local paths stay distinct even when both use the project's cache name.
+    if DEFAULT_BASE_MODEL_ID in base_models and len(base_models) == 2:
+        local_ref = next(iter(base_models - {DEFAULT_BASE_MODEL_ID}))
+        local_path = local_ref.replace("\\", "/").rstrip("/")
+        if (local_path.startswith("/") or ":/" in local_path) and local_path.rsplit("/", 1)[-1].lower() == "qwen35-9b":
+            base_models.remove(DEFAULT_BASE_MODEL_ID)
     if len(base_models) > 1:
         raise ValueError(f"Incompatible base models across adapters: {sorted(base_models)}")
     ref_a = sorted({k.rsplit(".lora_", 1)[0] for k in sds[0] if ".lora_A." in k})
