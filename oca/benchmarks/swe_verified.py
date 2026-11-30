@@ -17,7 +17,7 @@ import argparse
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
 import subprocess
@@ -25,13 +25,15 @@ import sys
 import tarfile
 import tempfile
 import time
+import unicodedata
 
 from .. import CONFIG, ROOT
 from ..grade import (
-    _limits,
+    GraderSandboxUnavailable,
     _OutputLimitExceeded,
+    _SANDBOX_WORK,
     _parse_pytest_counts,
-    _run_supervised,
+    _run_in_grader_sandbox,
     _safe_copy_tree,
 )
 from ..provenance import atomic_json
@@ -43,9 +45,11 @@ SWE_DEFAULT_WALL_TIMEOUT = 90
 SWE_DEFAULT_CPU_LIMIT = 90
 SMITH_DEFAULT_WALL_TIMEOUT = 60
 SMITH_DEFAULT_CPU_LIMIT = 60
+SWE_VERIFIED_FROZEN_PROTOCOL = ROOT / "protocol" / "swe_verified_60.json"
 
 _PROTECTED_SWE_CONFIG_BASENAMES = frozenset({"conftest.py", "pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml"})
 _PROTECTED_SWE_EXACT_PATHS = frozenset({"tests/runtests.py", "runtests.py"})
+_SWE_INSTANCE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
 
 def _is_test_tree_path(norm: str) -> bool:
@@ -305,26 +309,65 @@ def export_commit(mirror: Path, commit: str, dst: Path):
         tf.extractall(dst, filter="data")
 
 
-def apply_patch_in_dir(work_dir: Path, patch_text: str, reverse: bool = False) -> tuple[bool, str]:
-    """Apply a unified diff patch strictly inside `work_dir` (never climbing into a parent `.git` repo)."""
+def _run_git_apply(
+    work_dir: Path,
+    patch_text: str,
+    *,
+    reverse: bool,
+    recount: bool,
+    check: bool,
+) -> subprocess.CompletedProcess:
+    """Run one isolated git-apply validation or application attempt."""
+    env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(work_dir.parent)}
+    cmd = ["git", "apply", "--whitespace=nowarn"]
+    if reverse:
+        cmd.append("-R")
+    if recount:
+        cmd.append("--recount")
+    if check:
+        cmd.append("--check")
+    return subprocess.run(
+        [*cmd, "-"],
+        input=patch_text.encode("utf-8"), cwd=work_dir, env=env, capture_output=True, timeout=30,
+    )
+
+
+def check_patch_in_dir(work_dir: Path, patch_text: str, reverse: bool = False) -> tuple[bool, str]:
+    """Validate that a unified diff applies inside `work_dir` without changing the filesystem."""
     if not patch_text or not patch_text.strip():
         return True, ""
     work_dir = Path(work_dir).resolve()
-    env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(work_dir.parent)}
-    base_cmd = ["git", "apply", "--whitespace=nowarn"]
-    if reverse:
-        base_cmd.append("-R")
-    p = subprocess.run(
-        [*base_cmd, "-"],
-        input=patch_text.encode("utf-8"), cwd=work_dir, env=env, capture_output=True, timeout=30,
-    )
-    if p.returncode == 0:
+    last_error = ""
+    for recount in (False, True):
+        checked = _run_git_apply(
+            work_dir, patch_text, reverse=reverse, recount=recount, check=True,
+        )
+        if checked.returncode == 0:
+            return True, ""
+        last_error = checked.stderr.decode(errors="replace")[-600:]
+    return False, last_error
+
+
+def apply_patch_in_dir(work_dir: Path, patch_text: str, reverse: bool = False) -> tuple[bool, str]:
+    """Preflight and apply a unified diff strictly inside `work_dir`."""
+    if not patch_text or not patch_text.strip():
         return True, ""
-    p2 = subprocess.run(
-        [*base_cmd, "--recount", "-"],
-        input=patch_text.encode("utf-8"), cwd=work_dir, env=env, capture_output=True, timeout=30,
-    )
-    return (p2.returncode == 0), p2.stderr.decode(errors="replace")[-600:]
+    work_dir = Path(work_dir).resolve()
+    last_error = ""
+    for recount in (False, True):
+        checked = _run_git_apply(
+            work_dir, patch_text, reverse=reverse, recount=recount, check=True,
+        )
+        if checked.returncode != 0:
+            last_error = checked.stderr.decode(errors="replace")[-600:]
+            continue
+        applied = _run_git_apply(
+            work_dir, patch_text, reverse=reverse, recount=recount, check=False,
+        )
+        if applied.returncode == 0:
+            return True, ""
+        last_error = applied.stderr.decode(errors="replace")[-600:]
+    return False, last_error
 
 
 def extract_patch_py_files(patch_text: str) -> list[str]:
@@ -339,37 +382,84 @@ def extract_patch_py_files(patch_text: str) -> list[str]:
     return files
 
 
+class PatchPathError(ValueError):
+    """A unified-diff header contains an unsafe or unsupported path."""
+
+
+def _validated_patch_relpath(raw_path: str, prefix: str) -> str:
+    """Return one canonical repository-relative patch path or fail closed."""
+    if not raw_path.startswith(prefix):
+        raise PatchPathError(f"expected {prefix!r} path, got {raw_path!r}")
+    rel = raw_path[len(prefix):]
+    if not rel:
+        raise PatchPathError("empty patch path")
+    if "\\" in rel:
+        raise PatchPathError(f"backslash in patch path {raw_path!r}")
+    if any(unicodedata.category(ch) == "Cc" for ch in rel):
+        raise PatchPathError(f"control character in patch path {raw_path!r}")
+    parts = rel.split("/")
+    if any(part == "" for part in parts):
+        raise PatchPathError(f"empty path component in {raw_path!r}")
+    if any(part in (".", "..") for part in parts):
+        raise PatchPathError(f"dot path component in {raw_path!r}")
+    posix_path = PurePosixPath(rel)
+    windows_path = PureWindowsPath(rel)
+    if posix_path.is_absolute() or windows_path.is_absolute() or windows_path.drive:
+        raise PatchPathError(f"absolute or drive-qualified patch path {raw_path!r}")
+    return posix_path.as_posix()
+
+
+def _patch_header_relpath(raw_path: str, prefix: str) -> str | None:
+    if raw_path == "/dev/null":
+        return None
+    return _validated_patch_relpath(raw_path, prefix)
+
+
+def _resolved_beneath(root: Path, rel: str) -> Path:
+    """Resolve `rel` and prove the result remains beneath `root`."""
+    resolved_root = Path(root).resolve()
+    candidate = (resolved_root / rel).resolve()
+    try:
+        candidate.relative_to(resolved_root)
+    except ValueError as exc:
+        raise PatchPathError(f"patch path escapes {resolved_root}") from exc
+    return candidate
+
+
 def extract_patch_touched_files(patch_text: str) -> tuple[list[str], list[str]]:
-    """Return (existing_files_to_restore, newly_created_files) from a unified diff."""
+    """Return validated (existing_files_to_restore, newly_created_files) from a unified diff."""
     existing: list[str] = []
     created: list[str] = []
     seen_e, seen_c = set(), set()
     lines = (patch_text or "").splitlines()
     for i, ln in enumerate(lines):
         if ln.startswith("--- ") and i + 1 < len(lines) and lines[i + 1].startswith("+++ "):
-            old_p = ln[4:].strip()
-            new_p = lines[i + 1][4:].strip()
-            if old_p == "/dev/null" and new_p.startswith("b/"):
-                rel = new_p[2:].strip()
-                if rel and rel not in seen_c:
-                    seen_c.add(rel)
-                    created.append(rel)
-            elif old_p.startswith("a/"):
-                rel = old_p[2:].strip()
-                if rel and rel not in seen_e:
-                    seen_e.add(rel)
-                    existing.append(rel)
+            old_rel = _patch_header_relpath(ln[4:], "a/")
+            new_rel = _patch_header_relpath(lines[i + 1][4:], "b/")
+            if old_rel is None and new_rel is None:
+                raise PatchPathError("patch cannot use /dev/null for both paths")
+            if old_rel is None:
+                if new_rel not in seen_c:
+                    seen_c.add(new_rel)
+                    created.append(new_rel)
+            elif old_rel not in seen_e:
+                seen_e.add(old_rel)
+                existing.append(old_rel)
     return existing, created
 
 
 def save_clean_test_files(task_dir: Path, grader_dir: Path, test_patch: str) -> list[str]:
     """Snapshot unmodified base_commit copies of files modified by `test_patch` into `grader_dir/clean_tests`."""
     existing, created = extract_patch_touched_files(test_patch)
-    clean_root = grader_dir / "clean_tests"
+    patch_ok, patch_err = check_patch_in_dir(task_dir, test_patch)
+    if not patch_ok:
+        raise ValueError(f"test patch failed preflight: {patch_err}")
+    clean_root = _resolved_beneath(grader_dir, "clean_tests")
+    task_root = Path(task_dir).resolve()
     for rel in existing:
-        src = task_dir / rel
-        if src.is_file() and not src.is_symlink():
-            dst = clean_root / rel
+        src = _resolved_beneath(task_dir, rel)
+        if src.is_file() and not (task_root / rel).is_symlink():
+            dst = _resolved_beneath(clean_root, rel)
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
     return created
@@ -407,6 +497,17 @@ def grade_swe_dir(
     reverse_gold = bool(spec.get("reverse_gold_patch", False))
     grader_protocol = SWE_GRADER_PROTOCOL_SMITH if reverse_gold else SWE_GRADER_PROTOCOL_VERIFIED
     cpu_s = int(cpu_limit if cpu_limit is not None else timeout)
+    try:
+        extract_patch_touched_files(test_patch)
+    except PatchPathError as exc:
+        return {"status": "test_error", "detail": f"unsafe test_patch path: {exc}", "grade_infra_error": True,
+                "swe_grader_protocol": grader_protocol,
+                "passed": 0, "total": 0, "wall_seconds": round(time.monotonic() - started, 3)}
+    patch_ok, patch_err = check_patch_in_dir(work_dir, test_patch)
+    if not patch_ok:
+        return {"status": "test_error", "detail": f"test_patch failed: preflight: {patch_err}",
+                "grade_infra_error": True, "swe_grader_protocol": grader_protocol,
+                "passed": 0, "total": 0, "wall_seconds": round(time.monotonic() - started, 3)}
 
     with tempfile.TemporaryDirectory(prefix="oca-swe-grade-") as tmp:
         tmp_p = Path(tmp)
@@ -422,12 +523,6 @@ def grade_swe_dir(
         clean_tests = grader_dir / "clean_tests"
         if clean_tests.is_dir():
             _safe_copy_tree(clean_tests, tmp_p)
-        if test_patch:
-            _, created_test_files = extract_patch_touched_files(test_patch)
-            for rel in created_test_files:
-                cand_new = tmp_p / rel
-                if cand_new.is_file():
-                    cand_new.unlink(missing_ok=True)
         if apply_gold and gold_patch:
             ok_g, err_g = apply_patch_in_dir(tmp_p, gold_patch, reverse=reverse_gold)
             if not ok_g:
@@ -441,37 +536,23 @@ def grade_swe_dir(
                         "swe_grader_protocol": grader_protocol,
                         "passed": 0, "total": 0, "wall_seconds": round(time.monotonic() - started, 3)}
 
-        if os.name != "nt":
-            os.chmod(tmp_p, 0o755)
-            for r, _, fs in os.walk(tmp_p):
-                os.chmod(r, 0o755)
-                for fn in fs:
-                    os.chmod(os.path.join(r, fn), 0o644)
-
         py_exe = sys.executable
+        sandbox_venv = None
         if use_venv:
-            cand = Path(use_venv) / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+            cand = Path(use_venv) / "bin/python"
             if cand.is_file():
                 py_exe = str(cand)
+                sandbox_venv = use_venv
 
-        py_paths = [str(tmp_p)]
+        py_paths = [_SANDBOX_WORK]
         if (tmp_p / "src").is_dir():
-            py_paths.insert(0, str(tmp_p / "src"))
+            py_paths.insert(0, f"{_SANDBOX_WORK}/src")
         env = {
-            "PYTHONPATH": os.pathsep.join(py_paths),
+            "PYTHONPATH": ":".join(py_paths),
             "PYTHONDONTWRITEBYTECODE": "1",
-            "HOME": str(tmp_p),
         }
         if not use_venv:
             env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
-        if use_venv:
-            env["VIRTUAL_ENV"] = str(use_venv)
-        if os.name == "nt":
-            for k in ("SYSTEMROOT", "TEMP", "TMP", "PATH"):
-                if k in os.environ:
-                    env[k] = os.environ[k]
-        else:
-            env["PATH"] = f"{Path(py_exe).parent}:/usr/local/bin:/usr/bin:/bin"
 
         if runner == "django_runtests":
             labels = spec.get("django_labels") or extract_django_test_labels(f2p + p2p, test_patch)
@@ -479,7 +560,7 @@ def grade_swe_dir(
                 return {"status": "test_error", "detail": "no django test labels", "grade_infra_error": True,
                         "swe_grader_protocol": grader_protocol,
                         "passed": 0, "total": 0, "wall_seconds": round(time.monotonic() - started, 3)}
-            cmd = [py_exe, "-B", "tests/runtests.py", "--verbosity=1", "--parallel=1", *labels]
+            cmd = ["-B", "tests/runtests.py", "--verbosity=1", "--parallel=1", *labels]
         else:
             # Preserve historical SWE-smith reward shaping; Verified scoring runs every listed regression.
             regressions = p2p[:25] if spec.get("reverse_gold_patch") else p2p
@@ -498,17 +579,17 @@ def grade_swe_dir(
                             "passed": 0, "total": 0, "wall_seconds": round(time.monotonic() - started, 3)}
                 bare_targets = targets[:30] if spec.get("reverse_gold_patch") else targets
                 k_expr = " or ".join(dict.fromkeys(t.split("[", 1)[0] for t in bare_targets))
-                cmd = [py_exe, "-B", "-m", "pytest", "-q", "--tb=short",
+                cmd = ["-B", "-m", "pytest", "-q", "--tb=short",
                        "-o", "cache_dir=/tmp/oca_pytest_cache_unused", "-p", "no:cacheprovider",
                        "-k", k_expr, *test_files]
             else:
-                cmd = [py_exe, "-B", "-m", "pytest", "-q", "--tb=short",
+                cmd = ["-B", "-m", "pytest", "-q", "--tb=short",
                        "-o", "cache_dir=/tmp/oca_pytest_cache_unused", "-p", "no:cacheprovider", *targets]
 
         try:
-            proc = _run_supervised(
-                cmd, timeout=timeout, cwd=tmp_p, env=env,
-                preexec_fn=None if os.name == "nt" else _limits(cpu_s),
+            proc = _run_in_grader_sandbox(
+                py_exe, cmd, workspace=tmp_p, env=env, timeout=timeout, cpu_seconds=cpu_s,
+                venv_dir=sandbox_venv,
             )
         except subprocess.TimeoutExpired:
             return {"status": "test_timeout", "swe_grader_protocol": grader_protocol,
@@ -516,6 +597,10 @@ def grade_swe_dir(
         except _OutputLimitExceeded:
             return {"status": "test_error", "detail": "grader output limit exceeded",
                     "swe_grader_protocol": grader_protocol,
+                    "passed": 0, "total": 0, "wall_seconds": round(time.monotonic() - started, 3)}
+        except GraderSandboxUnavailable as exc:
+            return {"status": "test_error", "detail": f"grader sandbox unavailable: {exc}",
+                    "grade_infra_error": True, "swe_grader_protocol": grader_protocol,
                     "passed": 0, "total": 0, "wall_seconds": round(time.monotonic() - started, 3)}
 
     out = proc.stdout.decode(errors="replace")
@@ -574,9 +659,52 @@ def format_swe_task_md(repo: str, instance_id: str, problem_statement: str, runn
     )
 
 
+def _validate_swe_instance_id(instance_id: object) -> str:
+    """Return a short, portable basename suitable for one SWE task directory."""
+    if not isinstance(instance_id, str) or not instance_id or len(instance_id) > 128:
+        raise ValueError(f"unsafe SWE instance_id: {instance_id!r}")
+    windows_path = PureWindowsPath(instance_id)
+    if (
+        instance_id in {".", ".."}
+        or "/" in instance_id
+        or "\\" in instance_id
+        or windows_path.drive
+        or windows_path.root
+        or instance_id.endswith(".")
+        or any(unicodedata.category(char) == "Cc" for char in instance_id)
+        or _SWE_INSTANCE_ID_RE.fullmatch(instance_id) is None
+    ):
+        raise ValueError(f"unsafe SWE instance_id: {instance_id!r}")
+    return instance_id
+
+
+def _load_swe_build_protocol(protocol_file: Path | None) -> tuple[set[str], str]:
+    """Load safe task IDs and an immutable dataset revision from a frozen protocol."""
+    if protocol_file is None:
+        raise ValueError("SWE-Verified builds require a frozen protocol file")
+    ids, pdoc = frozen_task_ids(Path(protocol_file), "instance_ids")
+    revision = pdoc.get("dataset_revision")
+    if not isinstance(revision, str) or re.fullmatch(r"[0-9a-fA-F]{40}", revision) is None:
+        raise ValueError(f"{protocol_file} must pin dataset_revision to a 40-character commit SHA")
+    return {_validate_swe_instance_id(instance_id) for instance_id in ids}, revision
+
+
+def _safe_swe_instance_dir(root: Path, instance_id: object) -> Path:
+    """Resolve one validated instance directory and require it to be an exact child of root."""
+    safe_id = _validate_swe_instance_id(instance_id)
+    resolved_root = Path(root).resolve()
+    destination = (resolved_root / safe_id).resolve()
+    try:
+        destination.relative_to(resolved_root)
+    except ValueError as exc:
+        raise ValueError(f"SWE instance path escapes {resolved_root}: {instance_id!r}") from exc
+    if destination.parent != resolved_root or destination.name != safe_id:
+        raise ValueError(f"SWE instance path is not a direct child of {resolved_root}: {instance_id!r}")
+    return destination
+
+
 def validate_frozen_subset(tasks) -> None:
-    manifest = ROOT / "protocol" / "swe_verified_60.json"
-    ids, _ = frozen_task_ids(manifest, "instance_ids")
+    ids, _ = frozen_task_ids(SWE_VERIFIED_FROZEN_PROTOCOL, "instance_ids")
     actual = {t.id for t in tasks if t.task_dir.is_dir() and t.grader_dir.is_dir()}
     if actual != set(ids) or len(tasks) != len(ids):
         raise ValueError(f"Frozen SWE-Verified subset mismatch, missing={sorted(set(ids) - actual)}, "
@@ -589,32 +717,36 @@ def build_swe_verified_subset(
     clone_root: Path,
     max_total: int = 60,
     freeze_protocol: Path | None = None,
-    protocol_file: Path | None = None,
+    protocol_file: Path | None = SWE_VERIFIED_FROZEN_PROTOCOL,
 ) -> dict:
     from datasets import load_dataset
 
-    allowed_ids: set[str] | None = None
-    revision = None
-    if protocol_file:
-        ids, pdoc = frozen_task_ids(protocol_file, "instance_ids")
-        allowed_ids = set(ids)
-        max_total = len(allowed_ids)
-        revision = pdoc.get("dataset_revision")
+    allowed_ids, revision = _load_swe_build_protocol(protocol_file)
+    max_total = len(allowed_ids)
 
     ds = load_dataset("SWE-bench/SWE-bench_Verified", split="test", revision=revision)
     by_repo: dict[str, list[dict]] = {r: [] for r in PURE_PYTHON_SPECS}
     for row in ds:
         r = row["repo"]
-        if r in by_repo and (allowed_ids is None or row["instance_id"] in allowed_ids):
-            by_repo[r].append(dict(row))
+        iid = _validate_swe_instance_id(row["instance_id"])
+        if r in by_repo and iid in allowed_ids:
+            candidate = dict(row)
+            candidate["instance_id"] = iid
+            by_repo[r].append(candidate)
 
     out_dir.mkdir(parents=True, exist_ok=True)
+    resolved_out = out_dir.resolve()
+    tasks_root = resolved_out / "tasks"
+    grader_root = resolved_out / "grader"
+    for output_root in (tasks_root, grader_root):
+        if output_root.resolve() != output_root:
+            raise ValueError(f"SWE output root must not be a symlink: {output_root}")
     accepted: list[dict] = []
 
     for repo, spec in PURE_PYTHON_SPECS.items():
         if len(accepted) >= max_total:
             break
-        want = len(by_repo[repo]) if allowed_ids is not None else min(spec["target_count"], max_total - len(accepted))
+        want = len(by_repo[repo])
         # Prefer newer issues first (best Python 3.11 compatibility & modern APIs)
         candidates = sorted(by_repo[repo], key=lambda x: x["instance_id"], reverse=True)
         if not candidates:
@@ -628,8 +760,8 @@ def build_swe_verified_subset(
             if got >= want:
                 break
             iid = row["instance_id"]
-            tdir = out_dir / "tasks" / iid
-            gdir = out_dir / "grader" / iid
+            tdir = _safe_swe_instance_dir(tasks_root, iid)
+            gdir = _safe_swe_instance_dir(grader_root, iid)
             f2p = parse_swe_test_list(row.get("FAIL_TO_PASS"))
             p2p = parse_swe_test_list(row.get("PASS_TO_PASS"))
             if not f2p:
@@ -712,14 +844,14 @@ def build_swe_verified_subset(
             print(f"  [OK {got}/{want}] {iid}: base={res_base['passed']}/{res_base['total']} -> gold={res_gold['passed']}/{res_gold['total']}", flush=True)
 
     accepted.sort(key=lambda r: r["id"])
-    if allowed_ids is not None:
-        missing = allowed_ids - {row["id"] for row in accepted}
-        if missing:
-            raise RuntimeError(f"Frozen SWE-Verified tasks failed build or grading: {sorted(missing)}")
+    missing = allowed_ids - {row["id"] for row in accepted}
+    if missing:
+        raise RuntimeError(f"Frozen SWE-Verified tasks failed build or grading: {sorted(missing)}")
     atomic_json(out_dir / "manifest.json", {"tasks": accepted, "dataset_revision": revision})
     summary = {
         "benchmark": "SWE-bench/SWE-bench_Verified (Pure-Python Zero-Docker Verified Subset)",
         "n_verified": len(accepted),
+        "dataset_revision": revision,
         "by_repo": {r: sum(1 for a in accepted if a["repo"] == r) for r in PURE_PYTHON_SPECS},
         "instance_ids": [a["id"] for a in accepted],
     }
@@ -740,7 +872,8 @@ def main():
     ap.add_argument("--clone-root", type=Path, default=default_swe_mirrors_dir())
     ap.add_argument("--max-total", type=int, default=60)
     ap.add_argument("--freeze-protocol", type=Path, default=None)
-    ap.add_argument("--protocol", type=Path, default=None, help="Rebuild exact frozen instance_ids from protocol JSON")
+    ap.add_argument("--protocol", type=Path, default=SWE_VERIFIED_FROZEN_PROTOCOL,
+                    help="Rebuild exact frozen instance_ids and dataset revision from protocol JSON")
     ap.add_argument("--check", action="store_true", help="Check that the full frozen subset is present and exit")
     args = ap.parse_args()
     if args.check:
