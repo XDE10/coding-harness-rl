@@ -17,7 +17,7 @@ All scripts work out of the box and respect environment variables defined in `oc
 | --- | --- | --- |
 | **Install (CPU / Dev)** | `pip install -e .` | Python >= 3.11 (Linux / macOS / Windows) |
 | **Verify (CI Gate)** | `bash scripts/verify.sh` | CPU only. Install CPU PyTorch to run gradient checks. |
-| **Provision GPU Node** | `bash scripts/setup_gpu.sh` | Linux with working bubblewrap + 80–96 GB GPU + Node.js >= 20.6 and npm. Root also requires an unprivileged `agent` user. |
+| **Provision GPU Node** | `bash scripts/setup_gpu.sh` | Dedicated unprivileged account on Linux with working bubblewrap + 80–96 GB GPU + Node.js >= 20.6 and npm. Root execution is refused. |
 | **Paired Evaluation** | `bash scripts/run_eval.sh` | Linux GPU (auto-downloads `soup_v5_pi_qr_svd` if missing; supports `HARNESS=pi\|opencode\|mini_swe`, `SPLIT=heldout\|swe_verified`) |
 | **50-Step RL Training** | `bash scripts/run_train.sh` | Linux GPU (supports `HARNESS=pi\|opencode`, `STEPS=50`, `LORA_SEED=2026`, `ROLLOUT_SEED=42`, `LOSS_MODE=tis_clip\|gspo\|cispo`) |
 | **CPU LoRA Merge** | `python -u -m oca.merge --method qr_svd --adapter a=<path>:0.5 --adapter b=<path>:0.5 --out-dir <out>` | CPU only (~1s) |

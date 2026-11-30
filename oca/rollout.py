@@ -3,10 +3,9 @@
 Supports `single_file`, `repo_pytest`, and `swe_verified` tasks. On Linux/Colab:
 - Tightens per-trial temp workspace permissions to `0700` (preventing cross-trial peeking across
   concurrent workers);
-- Automatically wraps harness execution in `bubblewrap (bwrap)` mount/PID/IPC sandbox when supported
-  by the host kernel (keeping `runs/`, `grader/`, and sibling trial workspaces
-  invisible while still allowing loopback proxy traffic), with transparent fallback to unprivileged
-  `agent` UID isolation when container kernels disable user namespaces.
+- Wraps harness execution in a required `bubblewrap (bwrap)` mount/PID/IPC/network sandbox (keeping
+  `runs/`, `grader/`, sibling trials, host services, and external networks invisible) while carrying
+  only the trial's authenticated CaptureProxy route over a private Unix socket.
 """
 import asyncio
 import json
@@ -19,6 +18,7 @@ except ImportError:  # Windows host (only unit tests / offline helpers)
 import secrets
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import time
@@ -44,6 +44,55 @@ PROMPT_REPO = (
 
 _BWRAP_OK: bool | None = None
 _BWRAP_NET_OK: bool | None = None
+_TRIAL_PROXY_PORT = 8198
+
+# This wrapper runs inside each empty bubblewrap network namespace. The harness keeps its normal
+# localhost HTTP API, but the only bridge out of the namespace is its private CaptureProxy socket.
+_NETNS_BRIDGE = r"""
+import asyncio
+import sys
+
+socket_path, port, *command = sys.argv[1:]
+
+async def relay(client_reader, client_writer):
+    try:
+        proxy_reader, proxy_writer = await asyncio.open_unix_connection(socket_path)
+    except (ConnectionError, OSError):
+        client_writer.close()
+        await client_writer.wait_closed()
+        return
+
+    async def copy(reader, writer):
+        try:
+            while data := await reader.read(65536):
+                writer.write(data)
+                await writer.drain()
+        except (ConnectionError, OSError):
+            pass
+        finally:
+            try:
+                writer.write_eof()
+            except (AttributeError, ConnectionError, OSError):
+                pass
+
+    try:
+        await asyncio.gather(copy(client_reader, proxy_writer), copy(proxy_reader, client_writer))
+    finally:
+        proxy_writer.close()
+        client_writer.close()
+        await asyncio.gather(proxy_writer.wait_closed(), client_writer.wait_closed(), return_exceptions=True)
+
+async def main():
+    server = await asyncio.start_server(relay, "127.0.0.1", int(port))
+    try:
+        process = await asyncio.create_subprocess_exec(*command)
+        return await process.wait()
+    finally:
+        server.close()
+        await server.wait_closed()
+
+raise SystemExit(asyncio.run(main()))
+"""
 
 
 def probe_bwrap() -> bool:
@@ -94,10 +143,17 @@ def probe_bwrap_net() -> bool:
     return _BWRAP_NET_OK
 
 
-def build_bwrap_cmd(cmd: list[str], work: Path, home: Path, extra_ro_dirs: list[Path] | None = None) -> list[str]:
-    """Construct a bubblewrap command isolating filesystem visibility to system libs + this trial only."""
+def build_bwrap_cmd(cmd: list[str], work: Path, home: Path, proxy_socket: Path,
+                    extra_ro_dirs: list[Path] | None = None) -> list[str]:
+    """Construct a bubblewrap command with an empty netns and one Unix-socket proxy bridge."""
     bwrap = shutil.which("bwrap") or "bwrap"
-    args = [bwrap, "--die-with-parent", "--unshare-pid", "--unshare-ipc"]
+    bridge_python = next(
+        (path for path in ("/usr/local/bin/python3", "/usr/bin/python3") if os.path.exists(path)),
+        None,
+    )
+    if bridge_python is None:
+        raise RuntimeError("Network-isolated rollouts require python3 under /usr/local/bin or /usr/bin.")
+    args = [bwrap, "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--unshare-net"]
     for sys_ro in ("/usr", "/bin", "/lib", "/lib64", "/sbin", "/etc/alternatives", "/etc/ssl", "/etc/ld.so.cache",
                    "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/etc/passwd", "/etc/group", "/etc/hosts", "/etc/resolv.conf"):
         if os.path.exists(sys_ro):
@@ -118,7 +174,8 @@ def build_bwrap_cmd(cmd: list[str], work: Path, home: Path, extra_ro_dirs: list[
         "--bind", str(home), str(home),
         "--chdir", str(work),
         "--",
-        *cmd,
+        bridge_python, "-c", _NETNS_BRIDGE,
+        str(proxy_socket), str(_TRIAL_PROXY_PORT), *cmd,
     ]
     return args
 
@@ -136,21 +193,25 @@ def _agent_ids():
 def rollout_isolation(cfg: dict):
     r = cfg["rollout"]
     use_bwrap = bool(r.get("use_bwrap", True)) and probe_bwrap()
+    netns_available = bool(use_bwrap and probe_bwrap_net())
     ids = _agent_ids()
     if r.get("require_bwrap", False):
         if not use_bwrap:
             raise RuntimeError("This protocol requires working Linux bubblewrap. Run in a compatible environment.")
+        if not netns_available:
+            raise RuntimeError(
+                "This protocol requires bubblewrap network namespaces; refusing shared host networking."
+            )
         if os.geteuid() == 0 and ids is None:
             raise RuntimeError("When run as root, this protocol requires a dedicated unprivileged 'agent' account.")
-    return use_bwrap, ids
+    return bool(use_bwrap and netns_available), ids
 
 
 def isolation_status(cfg: dict) -> dict:
-    """Report the actual launch isolation tier separately from host `--unshare-net` capability."""
+    """Report the network-isolated launch tier used for rollout processes."""
     use_bwrap, ids = rollout_isolation(cfg)
-    # Current launch command (`build_bwrap_cmd`) shares the host network namespace so CLI reaches CaptureProxy.
     if use_bwrap:
-        tier = "bwrap_mount_only_uid" if ids else "bwrap_mount_only"
+        tier = "bwrap_netns_uid" if ids else "bwrap_netns"
     elif ids:
         tier = "uid_0700"
     else:
@@ -158,8 +219,8 @@ def isolation_status(cfg: dict) -> dict:
     return {
         "isolation_tier": tier,
         "bwrap_mount_pid_ipc": bool(use_bwrap),
-        "bwrap_netns_active": False,
-        "bwrap_netns_available": bool(probe_bwrap_net()) if use_bwrap else False,
+        "bwrap_netns_active": bool(use_bwrap),
+        "bwrap_netns_available": bool(use_bwrap),
         "agent_uid_isolated": bool(ids),
     }
 
@@ -213,6 +274,169 @@ def _populate_workspace(task, work: Path) -> tuple[dict[str, str], list[str]]:
             _copy_lf(task.task_dir / name, work / name)
             original[name] = (work / name).read_text(encoding="utf-8", errors="replace")
     return original, sorted(protected)
+
+
+class WorkspaceCollectionError(RuntimeError):
+    """The model-controlled workspace cannot be safely collected by the parent."""
+
+
+def _workspace_rel(rel: Path) -> str:
+    value = rel.as_posix()
+    return value if value != "." else "<root>"
+
+
+def _same_file(left: os.stat_result, right: os.stat_result) -> bool:
+    return (left.st_dev, left.st_ino) == (right.st_dev, right.st_ino)
+
+
+def _copy_workspace_dir_fd(src_fd: int, dst: Path, rel: Path) -> None:
+    """Recursively copy one opened directory without following model-created links."""
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    file_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        names = sorted(os.listdir(src_fd))
+    except OSError as exc:
+        raise WorkspaceCollectionError(f"workspace_unreadable: {_workspace_rel(rel)}") from exc
+
+    for name in names:
+        child_rel = rel / name
+        rel_s = _workspace_rel(child_rel)
+        try:
+            before = os.stat(name, dir_fd=src_fd, follow_symlinks=False)
+        except OSError as exc:
+            raise WorkspaceCollectionError(f"workspace_changed: {rel_s}") from exc
+        if stat.S_ISLNK(before.st_mode):
+            raise WorkspaceCollectionError(f"unsupported_symlink: {rel_s}")
+
+        child_dst = dst / name
+        if stat.S_ISDIR(before.st_mode):
+            try:
+                child_fd = os.open(name, dir_flags, dir_fd=src_fd)
+            except OSError as exc:
+                raise WorkspaceCollectionError(f"workspace_changed: {rel_s}") from exc
+            try:
+                opened = os.fstat(child_fd)
+                if not stat.S_ISDIR(opened.st_mode) or not _same_file(before, opened):
+                    raise WorkspaceCollectionError(f"workspace_changed: {rel_s}")
+                child_dst.mkdir(mode=0o700)
+                _copy_workspace_dir_fd(child_fd, child_dst, child_rel)
+                os.chmod(child_dst, stat.S_IMODE(opened.st_mode))
+            finally:
+                os.close(child_fd)
+            continue
+
+        if not stat.S_ISREG(before.st_mode):
+            raise WorkspaceCollectionError(f"unsupported_file: {rel_s}")
+        try:
+            child_fd = os.open(name, file_flags, dir_fd=src_fd)
+        except OSError as exc:
+            raise WorkspaceCollectionError(f"workspace_changed: {rel_s}") from exc
+        try:
+            opened = os.fstat(child_fd)
+            if not stat.S_ISREG(opened.st_mode) or not _same_file(before, opened):
+                raise WorkspaceCollectionError(f"workspace_changed: {rel_s}")
+            with os.fdopen(child_fd, "rb", closefd=False) as source, child_dst.open("xb") as target:
+                shutil.copyfileobj(source, target, length=1024 * 1024)
+            after = os.fstat(child_fd)
+            stable_fields = ("st_size", "st_mtime_ns", "st_ctime_ns")
+            if any(getattr(opened, field) != getattr(after, field) for field in stable_fields):
+                child_dst.unlink(missing_ok=True)
+                raise WorkspaceCollectionError(f"workspace_changed: {rel_s}")
+            os.chmod(child_dst, stat.S_IMODE(opened.st_mode))
+        finally:
+            os.close(child_fd)
+
+
+def _copy_workspace_checked(src: Path, dst: Path) -> None:
+    """Portable fallback with pre/post-open identity checks for platforms without openat()."""
+    root = src.resolve(strict=True)
+    for current, dirs, files in os.walk(src, topdown=True, followlinks=False):
+        current_p = Path(current)
+        rel_dir = current_p.relative_to(src)
+        target_dir = dst / rel_dir
+        if rel_dir != Path("."):
+            target_dir.mkdir(mode=0o700)
+
+        for name in sorted(dirs):
+            child = current_p / name
+            rel_s = _workspace_rel(rel_dir / name)
+            before = child.lstat()
+            if stat.S_ISLNK(before.st_mode):
+                raise WorkspaceCollectionError(f"unsupported_symlink: {rel_s}")
+            if not stat.S_ISDIR(before.st_mode):
+                raise WorkspaceCollectionError(f"unsupported_file: {rel_s}")
+
+        for name in sorted(files):
+            child = current_p / name
+            rel_s = _workspace_rel(rel_dir / name)
+            before = child.lstat()
+            if stat.S_ISLNK(before.st_mode):
+                raise WorkspaceCollectionError(f"unsupported_symlink: {rel_s}")
+            if not stat.S_ISREG(before.st_mode):
+                raise WorkspaceCollectionError(f"unsupported_file: {rel_s}")
+            if not child.resolve(strict=True).is_relative_to(root):
+                raise WorkspaceCollectionError(f"workspace_escape: {rel_s}")
+            target = target_dir / name
+            with child.open("rb") as source:
+                opened = os.fstat(source.fileno())
+                current_stat = child.lstat()
+                if not stat.S_ISREG(opened.st_mode) or not _same_file(before, opened) or not _same_file(opened, current_stat):
+                    raise WorkspaceCollectionError(f"workspace_changed: {rel_s}")
+                with target.open("xb") as output:
+                    shutil.copyfileobj(source, output, length=1024 * 1024)
+                after = os.fstat(source.fileno())
+            stable_fields = ("st_size", "st_mtime_ns", "st_ctime_ns")
+            if any(getattr(opened, field) != getattr(after, field) for field in stable_fields):
+                target.unlink(missing_ok=True)
+                raise WorkspaceCollectionError(f"workspace_changed: {rel_s}")
+            os.chmod(target, stat.S_IMODE(opened.st_mode))
+
+        os.chmod(target_dir, stat.S_IMODE(current_p.lstat().st_mode))
+
+
+def _snapshot_workspace(work: Path, snapshot: Path) -> None:
+    """Create a parent-owned regular-file snapshot before inspecting model output.
+
+    Linux and other openat-capable hosts anchor every lookup to an opened workspace
+    directory and use O_NOFOLLOW on each component. The fallback verifies resolved
+    containment and file identity both before and after opening.
+    """
+    work, snapshot = Path(work), Path(snapshot)
+    try:
+        root_before = work.lstat()
+    except OSError as exc:
+        raise WorkspaceCollectionError("workspace_unreadable: <root>") from exc
+    if stat.S_ISLNK(root_before.st_mode):
+        raise WorkspaceCollectionError("unsupported_symlink: <root>")
+    if not stat.S_ISDIR(root_before.st_mode):
+        raise WorkspaceCollectionError("unsupported_file: <root>")
+    snapshot.mkdir(mode=0o700)
+
+    descriptor_walk = (
+        os.name != "nt"
+        and hasattr(os, "O_DIRECTORY")
+        and hasattr(os, "O_NOFOLLOW")
+        and os.open in os.supports_dir_fd
+        and os.stat in os.supports_dir_fd
+        and os.listdir in os.supports_fd
+    )
+    if not descriptor_walk:
+        _copy_workspace_checked(work, snapshot)
+        return
+
+    root_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    try:
+        root_fd = os.open(work, root_flags)
+    except OSError as exc:
+        raise WorkspaceCollectionError("workspace_changed: <root>") from exc
+    try:
+        root_opened = os.fstat(root_fd)
+        if not stat.S_ISDIR(root_opened.st_mode) or not _same_file(root_before, root_opened):
+            raise WorkspaceCollectionError("workspace_changed: <root>")
+        _copy_workspace_dir_fd(root_fd, snapshot, Path("."))
+        os.chmod(snapshot, stat.S_IMODE(root_opened.st_mode))
+    finally:
+        os.close(root_fd)
 
 
 def _collect_final_code(task, work: Path, original: dict[str, str] | None = None) -> str | None:
@@ -414,18 +638,22 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
     r = cfg["rollout"]
     iso = isolation_status(cfg)
     use_bwrap, ids = rollout_isolation(cfg)
+    if not use_bwrap:
+        raise RuntimeError("Rollout execution requires an active bubblewrap network namespace.")
     harness = get_harness(harness_name)
     binary = harness.resolve_bin(cfg, bin_override)
     await harness.warmup(binary, cfg)
 
     tmp_parent = resolve_workdir_root(cfg)
-    root = Path(tempfile.mkdtemp(prefix=f"oca-{trial_id}-", dir=tmp_parent))
+    root = Path(tempfile.mkdtemp(prefix=f"oca-{secrets.token_hex(6)}-", dir=tmp_parent))
     work, home, original, protected_tests = await asyncio.to_thread(_setup_trial_fs, task, root, ids)
 
     prompt = PROMPT_REPO if task.kind in ("repo_pytest", "swe_verified") else PROMPT_SINGLE
-    # Route through an unguessable per-trial nonce so sibling processes cannot hijack another trial's proxy URL
-    route_id = f"{trial_id}-{secrets.token_hex(4)}"
-    base_url = f"{proxy.base}/t/{route_id}/v1"
+    # The harness sees only a loopback bridge inside its empty netns; the bridge reaches this trial's
+    # route over a dedicated Unix socket, which remains usable without exposing host networking.
+    route_id = f"{trial_id}-{secrets.token_hex(16)}"
+    proxy_socket = home / ".oca-capture-proxy.sock"
+    base_url = f"http://127.0.0.1:{_TRIAL_PROXY_PORT}/t/{route_id}/v1"
     cmd, env = harness.prepare(home, base_url, binary, prompt, cfg)
 
     # Prepend per-task venv bin dir if present (for SWE-bench Verified / SWE-smith pure-Python repos)
@@ -453,7 +681,7 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
         bin_prefix = bin_path.resolve().parent.parent
         if str(bin_prefix) not in ("/", "/usr", "/usr/local", "/opt", str(Path.home())):
             extra_ro.append(bin_prefix)
-    exec_cmd = build_bwrap_cmd(cmd, work, home, extra_ro_dirs=extra_ro or None) if use_bwrap else cmd
+    exec_cmd = build_bwrap_cmd(cmd, work, home, proxy_socket, extra_ro_dirs=extra_ro or None)
 
     budget = {"max_model_calls": r["max_model_calls"], "max_output_tokens_per_trial": r["max_output_tokens_per_trial"]}
     safe_intercept = bool(r.get("safe_intercept", False))
@@ -464,6 +692,10 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
         safe_intercept=safe_intercept, protected_paths=["TASK.md", *protected_tests],
         protect_repo_tests=protect_repo_tests, allow_requests_lib=allow_requests_lib,
     )
+    await proxy.bind_trial_socket(route_id, proxy_socket)
+    os.chmod(proxy_socket, 0o600)
+    if ids:
+        os.chown(proxy_socket, *ids)
 
     def demote():
         os.setsid()
@@ -480,11 +712,18 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
 
     started = time.time()
     timed_out = False
-    proc = await asyncio.create_subprocess_exec(
-        *exec_cmd, cwd=work, env=env,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        preexec_fn=None if os.name == "nt" else demote,
-    )
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *exec_cmd, cwd=work, env=env,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            preexec_fn=None if os.name == "nt" else demote,
+        )
+    except BaseException:
+        await proxy.release_trial_socket(route_id)
+        proxy.trials.pop(route_id, None)
+        if not keep_workdir:
+            shutil.rmtree(root, ignore_errors=True)
+        raise
     try:
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=r["timeout_seconds"])
     except asyncio.TimeoutError:
@@ -504,21 +743,33 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
             await proc.wait()
         except Exception:
             pass
+        await proxy.release_trial_socket(route_id)
         proxy.trials.pop(route_id, None)
         if not keep_workdir:
             shutil.rmtree(root, ignore_errors=True)
         raise
 
     wall = time.time() - started
+    await proxy.release_trial_socket(route_id)
     trial = proxy.pop(route_id)
 
     from .benchmarks.swe_verified import is_swe_verified_eval_task
     from .grade import is_grader_infra_verdict
 
-    final = await asyncio.to_thread(_collect_final_code, task, work, original)
+    snapshot_tmp = tempfile.TemporaryDirectory(prefix=f"oca-collect-{trial_id}-", dir=tmp_parent)
+    safe_work = Path(snapshot_tmp.name) / "repo"
+    try:
+        await asyncio.to_thread(_snapshot_workspace, work, safe_work)
+    except Exception:
+        snapshot_tmp.cleanup()
+        if not keep_workdir:
+            shutil.rmtree(root, ignore_errors=True)
+        raise
+
+    final = await asyncio.to_thread(_collect_final_code, task, safe_work, original)
     policy_turns = [t for t in trial.turns if not t.get("aux")]
     flags = hack_flags(
-        work, original, final, turns=policy_turns,
+        safe_work, original, final, turns=policy_turns,
         protected_files=protected_tests, allow_requests_lib=allow_requests_lib,
     )
     model_patch, patch_error = "", None
@@ -528,20 +779,20 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
 
     if is_verified_eval:
         protected_swe_violations, stripped_diagnostic_tests = await asyncio.to_thread(
-            _audit_swe_verified_workspace, task, work
+            _audit_swe_verified_workspace, task, safe_work
         )
         if protected_swe_violations and "modified_swe_test_assets" not in flags:
             flags.append("modified_swe_test_assets")
         if not flags:
             try:
                 model_patch = await asyncio.to_thread(
-                    _collect_unified_diff, task, work, exclude_paths=set(stripped_diagnostic_tests)
+                    _collect_unified_diff, task, safe_work, exclude_paths=set(stripped_diagnostic_tests)
                 )
             except (PatchExportError, OSError, subprocess.TimeoutExpired) as exc:
                 patch_error = str(exc)
     elif not flags:
         try:
-            model_patch = await asyncio.to_thread(_collect_unified_diff, task, work)
+            model_patch = await asyncio.to_thread(_collect_unified_diff, task, safe_work)
         except (PatchExportError, OSError, subprocess.TimeoutExpired) as exc:
             patch_error = str(exc)
 
@@ -599,7 +850,7 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
                 )
         else:
             verdict = await asyncio.to_thread(
-                grade_task, task, work, cfg["grade"]["timeout_seconds"], grade_cfg=cfg.get("grade")
+                grade_task, task, safe_work, cfg["grade"]["timeout_seconds"], grade_cfg=cfg.get("grade")
             )
     except Exception as exc:
         verdict = {"status": "test_error", "detail": f"grader_exception: {exc!r}",
@@ -615,6 +866,7 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
         "grade_infra_error": infra_err,
     }
     atomic_json(record_path, record)
+    snapshot_tmp.cleanup()
     if not keep_workdir:
         shutil.rmtree(root, ignore_errors=True)
     return record

@@ -26,7 +26,7 @@ python -m pip install -e .
 bash scripts/verify.sh
 ```
 
-For GPU runs, use Linux with working bubblewrap, Node.js 20.6 or later, and an 80–96 GB GPU as used in the V5 experiments. Running as root requires an unprivileged `agent` account. Setup downloads the base weights and recommended adapter.
+For GPU runs, use Linux with working bubblewrap, Node.js 20.6 or later, and an 80–96 GB GPU as used in the V5 experiments. Run setup from a dedicated unprivileged account; the script refuses root execution before installing registry packages. Setup downloads the base weights and recommended adapter.
 
 ```bash
 bash scripts/setup_gpu.sh
@@ -81,7 +81,7 @@ python -m pip install -e .
 bash scripts/verify.sh
 ```
 
-GPU 实验需要 Linux、可用的 bubblewrap、Node.js 20.6 或更高版本。V5 使用 80–96 GB 显存的 GPU。以 root 运行时需要独立的非特权 `agent` 用户。部署脚本会下载基座与推荐 adapter。
+GPU 实验需要 Linux、可用的 bubblewrap、Node.js 20.6 或更高版本。V5 使用 80–96 GB 显存的 GPU。请使用独立的非特权账户运行部署；脚本会在安装 registry 软件包之前拒绝 root 执行。部署脚本会下载基座与推荐 adapter。
 
 ```bash
 bash scripts/setup_gpu.sh

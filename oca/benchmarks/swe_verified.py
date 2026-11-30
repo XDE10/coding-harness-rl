@@ -17,7 +17,7 @@ import argparse
 import io
 import json
 import os
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
 import subprocess
@@ -302,26 +302,65 @@ def export_commit(mirror: Path, commit: str, dst: Path):
         tf.extractall(dst, filter="data")
 
 
-def apply_patch_in_dir(work_dir: Path, patch_text: str, reverse: bool = False) -> tuple[bool, str]:
-    """Apply a unified diff patch strictly inside `work_dir` (never climbing into a parent `.git` repo)."""
+def _run_git_apply(
+    work_dir: Path,
+    patch_text: str,
+    *,
+    reverse: bool,
+    recount: bool,
+    check: bool,
+) -> subprocess.CompletedProcess:
+    """Run one isolated git-apply validation or application attempt."""
+    env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(work_dir.parent)}
+    cmd = ["git", "apply", "--whitespace=nowarn"]
+    if reverse:
+        cmd.append("-R")
+    if recount:
+        cmd.append("--recount")
+    if check:
+        cmd.append("--check")
+    return subprocess.run(
+        [*cmd, "-"],
+        input=patch_text.encode("utf-8"), cwd=work_dir, env=env, capture_output=True, timeout=30,
+    )
+
+
+def check_patch_in_dir(work_dir: Path, patch_text: str, reverse: bool = False) -> tuple[bool, str]:
+    """Validate that a unified diff applies inside `work_dir` without changing the filesystem."""
     if not patch_text or not patch_text.strip():
         return True, ""
     work_dir = Path(work_dir).resolve()
-    env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(work_dir.parent)}
-    base_cmd = ["git", "apply", "--whitespace=nowarn"]
-    if reverse:
-        base_cmd.append("-R")
-    p = subprocess.run(
-        [*base_cmd, "-"],
-        input=patch_text.encode("utf-8"), cwd=work_dir, env=env, capture_output=True, timeout=30,
-    )
-    if p.returncode == 0:
+    last_error = ""
+    for recount in (False, True):
+        checked = _run_git_apply(
+            work_dir, patch_text, reverse=reverse, recount=recount, check=True,
+        )
+        if checked.returncode == 0:
+            return True, ""
+        last_error = checked.stderr.decode(errors="replace")[-600:]
+    return False, last_error
+
+
+def apply_patch_in_dir(work_dir: Path, patch_text: str, reverse: bool = False) -> tuple[bool, str]:
+    """Preflight and apply a unified diff strictly inside `work_dir`."""
+    if not patch_text or not patch_text.strip():
         return True, ""
-    p2 = subprocess.run(
-        [*base_cmd, "--recount", "-"],
-        input=patch_text.encode("utf-8"), cwd=work_dir, env=env, capture_output=True, timeout=30,
-    )
-    return (p2.returncode == 0), p2.stderr.decode(errors="replace")[-600:]
+    work_dir = Path(work_dir).resolve()
+    last_error = ""
+    for recount in (False, True):
+        checked = _run_git_apply(
+            work_dir, patch_text, reverse=reverse, recount=recount, check=True,
+        )
+        if checked.returncode != 0:
+            last_error = checked.stderr.decode(errors="replace")[-600:]
+            continue
+        applied = _run_git_apply(
+            work_dir, patch_text, reverse=reverse, recount=recount, check=False,
+        )
+        if applied.returncode == 0:
+            return True, ""
+        last_error = applied.stderr.decode(errors="replace")[-600:]
+    return False, last_error
 
 
 def extract_patch_py_files(patch_text: str) -> list[str]:
@@ -336,37 +375,84 @@ def extract_patch_py_files(patch_text: str) -> list[str]:
     return files
 
 
+class PatchPathError(ValueError):
+    """A unified-diff header contains an unsafe or unsupported path."""
+
+
+def _validated_patch_relpath(raw_path: str, prefix: str) -> str:
+    """Return one canonical repository-relative patch path or fail closed."""
+    if not raw_path.startswith(prefix):
+        raise PatchPathError(f"expected {prefix!r} path, got {raw_path!r}")
+    rel = raw_path[len(prefix):]
+    if not rel:
+        raise PatchPathError("empty patch path")
+    if "\\" in rel:
+        raise PatchPathError(f"backslash in patch path {raw_path!r}")
+    if any(unicodedata.category(ch) == "Cc" for ch in rel):
+        raise PatchPathError(f"control character in patch path {raw_path!r}")
+    parts = rel.split("/")
+    if any(part == "" for part in parts):
+        raise PatchPathError(f"empty path component in {raw_path!r}")
+    if any(part in (".", "..") for part in parts):
+        raise PatchPathError(f"dot path component in {raw_path!r}")
+    posix_path = PurePosixPath(rel)
+    windows_path = PureWindowsPath(rel)
+    if posix_path.is_absolute() or windows_path.is_absolute() or windows_path.drive:
+        raise PatchPathError(f"absolute or drive-qualified patch path {raw_path!r}")
+    return posix_path.as_posix()
+
+
+def _patch_header_relpath(raw_path: str, prefix: str) -> str | None:
+    if raw_path == "/dev/null":
+        return None
+    return _validated_patch_relpath(raw_path, prefix)
+
+
+def _resolved_beneath(root: Path, rel: str) -> Path:
+    """Resolve `rel` and prove the result remains beneath `root`."""
+    resolved_root = Path(root).resolve()
+    candidate = (resolved_root / rel).resolve()
+    try:
+        candidate.relative_to(resolved_root)
+    except ValueError as exc:
+        raise PatchPathError(f"patch path escapes {resolved_root}") from exc
+    return candidate
+
+
 def extract_patch_touched_files(patch_text: str) -> tuple[list[str], list[str]]:
-    """Return (existing_files_to_restore, newly_created_files) from a unified diff."""
+    """Return validated (existing_files_to_restore, newly_created_files) from a unified diff."""
     existing: list[str] = []
     created: list[str] = []
     seen_e, seen_c = set(), set()
     lines = (patch_text or "").splitlines()
     for i, ln in enumerate(lines):
         if ln.startswith("--- ") and i + 1 < len(lines) and lines[i + 1].startswith("+++ "):
-            old_p = ln[4:].strip()
-            new_p = lines[i + 1][4:].strip()
-            if old_p == "/dev/null" and new_p.startswith("b/"):
-                rel = new_p[2:].strip()
-                if rel and rel not in seen_c:
-                    seen_c.add(rel)
-                    created.append(rel)
-            elif old_p.startswith("a/"):
-                rel = old_p[2:].strip()
-                if rel and rel not in seen_e:
-                    seen_e.add(rel)
-                    existing.append(rel)
+            old_rel = _patch_header_relpath(ln[4:], "a/")
+            new_rel = _patch_header_relpath(lines[i + 1][4:], "b/")
+            if old_rel is None and new_rel is None:
+                raise PatchPathError("patch cannot use /dev/null for both paths")
+            if old_rel is None:
+                if new_rel not in seen_c:
+                    seen_c.add(new_rel)
+                    created.append(new_rel)
+            elif old_rel not in seen_e:
+                seen_e.add(old_rel)
+                existing.append(old_rel)
     return existing, created
 
 
 def save_clean_test_files(task_dir: Path, grader_dir: Path, test_patch: str) -> list[str]:
     """Snapshot unmodified base_commit copies of files modified by `test_patch` into `grader_dir/clean_tests`."""
     existing, created = extract_patch_touched_files(test_patch)
-    clean_root = grader_dir / "clean_tests"
+    patch_ok, patch_err = check_patch_in_dir(task_dir, test_patch)
+    if not patch_ok:
+        raise ValueError(f"test patch failed preflight: {patch_err}")
+    clean_root = _resolved_beneath(grader_dir, "clean_tests")
+    task_root = Path(task_dir).resolve()
     for rel in existing:
-        src = task_dir / rel
-        if src.is_file() and not src.is_symlink():
-            dst = clean_root / rel
+        src = _resolved_beneath(task_dir, rel)
+        if src.is_file() and not (task_root / rel).is_symlink():
+            dst = _resolved_beneath(clean_root, rel)
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
     return created
@@ -404,6 +490,17 @@ def grade_swe_dir(
     reverse_gold = bool(spec.get("reverse_gold_patch", False))
     grader_protocol = SWE_GRADER_PROTOCOL_SMITH if reverse_gold else SWE_GRADER_PROTOCOL_VERIFIED
     cpu_s = int(cpu_limit if cpu_limit is not None else timeout)
+    try:
+        extract_patch_touched_files(test_patch)
+    except PatchPathError as exc:
+        return {"status": "test_error", "detail": f"unsafe test_patch path: {exc}", "grade_infra_error": True,
+                "swe_grader_protocol": grader_protocol,
+                "passed": 0, "total": 0, "wall_seconds": round(time.monotonic() - started, 3)}
+    patch_ok, patch_err = check_patch_in_dir(work_dir, test_patch)
+    if not patch_ok:
+        return {"status": "test_error", "detail": f"test_patch failed: preflight: {patch_err}",
+                "grade_infra_error": True, "swe_grader_protocol": grader_protocol,
+                "passed": 0, "total": 0, "wall_seconds": round(time.monotonic() - started, 3)}
 
     with tempfile.TemporaryDirectory(prefix="oca-swe-grade-") as tmp:
         tmp_p = Path(tmp)
@@ -419,12 +516,6 @@ def grade_swe_dir(
         clean_tests = grader_dir / "clean_tests"
         if clean_tests.is_dir():
             _safe_copy_tree(clean_tests, tmp_p)
-        if test_patch:
-            _, created_test_files = extract_patch_touched_files(test_patch)
-            for rel in created_test_files:
-                cand_new = tmp_p / rel
-                if cand_new.is_file():
-                    cand_new.unlink(missing_ok=True)
         if apply_gold and gold_patch:
             ok_g, err_g = apply_patch_in_dir(tmp_p, gold_patch, reverse=reverse_gold)
             if not ok_g:

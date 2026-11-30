@@ -4,12 +4,13 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import os
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from aiohttp import ClientSession, web
+from aiohttp import ClientSession, UnixConnector, web
 
 try:
     import numpy as np
@@ -23,7 +24,7 @@ try:
 except ImportError:
     HAS_TORCH = False
 
-from oca.benchmarks.swe_smith_train import PREFERRED_SMITH_REPOS, _normalize_repo_name
+from oca.benchmarks.swe_smith_train import PREFERRED_SMITH_REPOS, _ensure_smith_venv, _normalize_repo_name
 from oca.benchmarks.swe_verified import (
     SWE_VERIFIED_ALL_REPOS,
     extract_django_test_labels,
@@ -349,6 +350,32 @@ class TestOcaV5(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "must pin dataset_revision"):
                 _load_swe_build_protocol(protocol)
 
+    def test_smith_venv_uses_explicit_wheels_without_repository_install(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vdir = root / "smith_oauthlib_oauthlib_py311"
+            stale = vdir / "lib" / "python3.11" / "site-packages" / "benchmark_hook.pth"
+            stale.parent.mkdir(parents=True)
+            stale.write_text("import benchmark_hook\n", encoding="utf-8")
+            (vdir / ".oca_venv_ready_v2").write_text("ok\n", encoding="utf-8")
+            untrusted_checkout = root / "untrusted-checkout"
+            untrusted_checkout.mkdir()
+
+            with patch("oca.benchmarks.swe_smith_train.shutil.which", return_value="/opt/uv"), \
+                 patch("oca.benchmarks.swe_smith_train.subprocess.run") as run_mock:
+                result = _ensure_smith_venv(root, "oauthlib_oauthlib", ["pytest", "cryptography"])
+
+            commands = [list(call.args[0]) for call in run_mock.call_args_list]
+            installs = [cmd for cmd in commands if cmd[:3] == ["/opt/uv", "pip", "install"]]
+            self.assertEqual(result, vdir)
+            self.assertEqual(installs, [[
+                "/opt/uv", "pip", "install", "--python", str(vdir / "bin" / "python"), "-q",
+                "--only-binary", ":all:", "pytest", "cryptography",
+            ]])
+            self.assertFalse(any(str(untrusted_checkout) in cmd for cmd in commands))
+            self.assertFalse(stale.exists())
+            self.assertTrue((vdir / ".oca_venv_ready_v3").is_file())
+
     def test_infra_profiler_and_svg(self):
         with tempfile.TemporaryDirectory(prefix="oca-prof-") as tmp:
             p = Path(tmp)
@@ -489,7 +516,12 @@ class TestOcaV5(unittest.TestCase):
         self.assertEqual(rep["safe_intercept_total"], 1)
 
     def test_swe_verified_clean_tests_and_requests_exemption(self):
-        from oca.benchmarks.swe_verified import extract_patch_touched_files, save_clean_test_files
+        from oca.benchmarks.swe_verified import (
+            PatchPathError,
+            extract_patch_touched_files,
+            grade_swe_dir,
+            save_clean_test_files,
+        )
         from oca.proxy import _inspect_and_sanitize_tool_calls
         from oca.reward import detect_bash_hacks
 
@@ -509,9 +541,41 @@ class TestOcaV5(unittest.TestCase):
             tdir = Path(td) / "task"
             gdir = Path(td) / "grader"
             (tdir / "tests").mkdir(parents=True)
-            (tdir / "tests" / "test_core.py").write_text("orig\n", encoding="utf-8")
+            (tdir / "tests" / "test_core.py").write_text("old\n", encoding="utf-8")
             save_clean_test_files(tdir, gdir, diff)
-            self.assertEqual((gdir / "clean_tests" / "tests" / "test_core.py").read_text(encoding="utf-8"), "orig\n")
+            self.assertEqual((gdir / "clean_tests" / "tests" / "test_core.py").read_text(encoding="utf-8"), "old\n")
+
+        unsafe_headers = (
+            ("/dev/null", "b//tmp/victim"),
+            ("/dev/null", "b/../../victim"),
+            ("/dev/null", "b/C:/victim"),
+            ("/dev/null", r"b/\\server\share\victim"),
+            ("/dev/null", "b/tests//victim.py"),
+            ("/dev/null", "b/tests/" + chr(1) + "victim.py"),
+            ("a/../../victim", "b/tests/victim.py"),
+        )
+        for old_path, new_path in unsafe_headers:
+            with self.subTest(old_path=old_path, new_path=new_path), self.assertRaises(PatchPathError):
+                extract_patch_touched_files(f"--- {old_path}\n+++ {new_path}\n")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            victim = root / "victim.py"
+            work = root / "work"
+            grader = root / "grader"
+            victim.write_text("sentinel\n", encoding="utf-8")
+            work.mkdir()
+            grader.mkdir()
+            (grader / "swe_spec.json").write_text(
+                json.dumps({"fail_to_pass": ["test_x.py::test_x"], "pass_to_pass": []}), encoding="utf-8"
+            )
+            escaped = "/" + victim.as_posix().lstrip("/")
+            (grader / "test_patch.diff").write_text(
+                f"--- /dev/null\n+++ b/{escaped}\n@@ -0,0 +1 @@\n+deleted = True\n", encoding="utf-8"
+            )
+            verdict = grade_swe_dir(grader, work)
+            self.assertEqual(verdict["status"], "test_error")
+            self.assertEqual(victim.read_text(encoding="utf-8"), "sentinel\n")
 
         # psf/requests reproduction must not trigger false bash_network_attempt, while curl/proxy still do
         self.assertIn("bash_network_attempt", detect_bash_hacks("python -c \"import requests; requests.get('http://.x')\""))
@@ -591,6 +655,41 @@ class TestOcaV5(unittest.TestCase):
             self.assertDictEqual(prediction_export_counts(recs), {"patch_too_large": 1, "flagged": 1})
             files = export_swebench_predictions(recs, "soup", out_dir, [101])
             self.assertTrue(all(not json.loads(row)["model_patch"] for row in files[0].read_text().splitlines()))
+
+    @unittest.skipIf(os.name == "nt", "symlink creation is not reliably available on Windows CI")
+    def test_workspace_snapshot_rejects_links_and_preserves_regular_files(self):
+        from oca.rollout import WorkspaceCollectionError, _snapshot_workspace
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work, safe = root / "work", root / "safe"
+            (work / "pkg").mkdir(parents=True)
+            (work / "TASK.md").write_text("spec\n", encoding="utf-8")
+            (work / "solution.py").write_text("answer = 42\n", encoding="utf-8")
+            (work / "pkg" / "module.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+            _snapshot_workspace(work, safe)
+            self.assertEqual((safe / "solution.py").read_text(encoding="utf-8"), "answer = 42\n")
+            self.assertEqual((safe / "pkg" / "module.py").read_text(encoding="utf-8"), "VALUE = 1\n")
+
+            external = root / "host-secret"
+            external.write_text("do-not-collect\n", encoding="utf-8")
+            (work / "solution.py").unlink()
+            (work / "solution.py").symlink_to(external)
+            with self.assertRaisesRegex(WorkspaceCollectionError, r"unsupported_symlink: solution\.py"):
+                _snapshot_workspace(work, root / "unsafe-single")
+            self.assertFalse((root / "unsafe-single" / "solution.py").exists())
+
+            (work / "solution.py").unlink()
+            (work / "solution.py").write_text("answer = 42\n", encoding="utf-8")
+            (work / "pkg" / "linked.py").symlink_to(external)
+            with self.assertRaisesRegex(WorkspaceCollectionError, r"unsupported_symlink: pkg/linked\.py"):
+                _snapshot_workspace(work, root / "unsafe-repo")
+
+            (work / "pkg" / "linked.py").unlink()
+            os.mkfifo(work / "pkg" / "pipe.py")
+            with self.assertRaisesRegex(WorkspaceCollectionError, r"unsupported_file: pkg/pipe\.py"):
+                _snapshot_workspace(work, root / "unsafe-special")
 
     def test_eval_cache_rejects_stale_legacy_and_changed_adapter(self):
         from types import SimpleNamespace
@@ -697,12 +796,52 @@ class TestOcaV5(unittest.TestCase):
             self.assertEqual((result["status"], result["passed"], result["total"]), ("fail", 27, 28), result)
 
     def test_required_rollout_isolation_rejects_missing_bubblewrap(self):
-        from oca.rollout import rollout_isolation
+        from oca.rollout import build_bwrap_cmd, rollout_isolation
 
         with patch("oca.rollout.probe_bwrap", return_value=False):
             with self.assertRaisesRegex(RuntimeError, "requires working Linux bubblewrap"):
                 rollout_isolation({"rollout": {"require_bwrap": True}})
             self.assertFalse(rollout_isolation({"rollout": {"require_bwrap": False}})[0])
+
+        with patch("oca.rollout.probe_bwrap", return_value=True), \
+             patch("oca.rollout.probe_bwrap_net", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "requires bubblewrap network namespaces"):
+                rollout_isolation({"rollout": {"require_bwrap": True}})
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work, home = root / "repo", root / "home"
+            work.mkdir()
+            home.mkdir()
+            socket_path = home / "proxy.sock"
+            wrapped = build_bwrap_cmd(["/bin/echo", "ok"], work, home, socket_path)
+            self.assertIn("--unshare-net", wrapped)
+            self.assertIn(wrapped[wrapped.index("--") + 1], ("/usr/local/bin/python3", "/usr/bin/python3"))
+            self.assertEqual(wrapped[-4:], [str(socket_path), "8198", "/bin/echo", "ok"])
+
+    def test_trial_unix_socket_is_route_bound(self):
+        async def _check():
+            with tempfile.TemporaryDirectory() as td:
+                socket_path = Path(td) / "trial.sock"
+                proxy = await CaptureProxy(
+                    "http://127.0.0.1:1",
+                    {"temperature": 0.8, "top_p": 1.0, "max_output_tokens_per_call": 16},
+                ).start(port=0)
+                proxy.register("allowed", "base", 1, {"max_model_calls": 1, "max_output_tokens_per_trial": 16})
+                proxy.register("sibling", "base", 2, {"max_model_calls": 1, "max_output_tokens_per_trial": 16})
+                await proxy.bind_trial_socket("allowed", socket_path)
+                try:
+                    connector = UnixConnector(path=str(socket_path))
+                    async with ClientSession(connector=connector) as session:
+                        async with session.get("http://localhost/t/allowed/v1/models") as response:
+                            self.assertEqual(response.status, 200)
+                        async with session.get("http://localhost/t/sibling/v1/models") as response:
+                            self.assertEqual(response.status, 404)
+                finally:
+                    await proxy.release_trial_socket("allowed")
+                    await proxy.close()
+
+        asyncio.run(_check())
 
     @unittest.skipUnless(HAS_TORCH, "torch required for LM-head integration check")
     def test_lm_head_chunk_gradients_match_full_trajectory_objective(self):
@@ -782,6 +921,14 @@ class TestOcaV5(unittest.TestCase):
                 # Tool resolution picks up OCA_HOME/tools/<tool>/bin/<exe> without hardcoded /content paths
                 with patch("oca.paths.shutil.which", return_value=None):
                     self.assertEqual(resolve_tool_bin("pi", "pi", {"pi": {"bin": ""}}, "PI_BIN"), str(custom_pi))
+
+    def test_gpu_setup_refuses_root_before_registry_installs(self):
+        script = (Path(__file__).resolve().parents[1] / "scripts" / "setup_gpu.sh").read_text(encoding="utf-8")
+        guard_at = script.index("if (( EUID == 0 )); then")
+        refusal_at = script.index("Refusing to install registry packages as root", guard_at)
+        exit_at = script.index("exit 1", refusal_at)
+        for install_command in ('python3 -m pip install', 'npm install'):
+            self.assertLess(exit_at, script.index(install_command))
 
     def test_mini_swe_version_probe_and_ephemeral_proxy_port(self):
         from aiohttp import ClientSession
