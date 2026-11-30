@@ -232,6 +232,162 @@ class TestOcaV5(unittest.TestCase):
         self.assertIn("/grader/cases.json", raw_cmd)
         self.assertIn("bash_probe_grader", trial.turns[0]["safe_intercepted"])
 
+    def test_proxy_concurrent_token_reservations_cap_aggregate(self):
+        async def _run():
+            allocations = []
+            all_admitted = asyncio.Event()
+            release = asyncio.Event()
+
+            async def fake(req):
+                body = await req.json()
+                n_tokens = body["max_tokens"]
+                allocations.append(n_tokens)
+                if len(allocations) == 3:
+                    all_admitted.set()
+                await release.wait()
+                return web.json_response({
+                    "id": f"chatcmpl-{len(allocations)}", "created": 1, "model": "base",
+                    "prompt_token_ids": [1, 2],
+                    "choices": [{"index": 0, "finish_reason": "stop",
+                                 "token_ids": list(range(n_tokens)),
+                                 "logprobs": {"content": [{"logprob": -0.1}] * n_tokens},
+                                 "message": {"role": "assistant", "content": "ok"}}],
+                    "usage": {"prompt_tokens": 2, "completion_tokens": n_tokens},
+                })
+
+            app = web.Application()
+            app.router.add_post("/v1/chat/completions", fake)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            up_port = site._server.sockets[0].getsockname()[1]
+            proxy = await CaptureProxy(
+                f"http://127.0.0.1:{up_port}",
+                {"temperature": 0.8, "top_p": 1.0, "enable_thinking": False,
+                 "max_output_tokens_per_call": 4},
+            ).start(port=0)
+            proxy.register(
+                "t-budget", "base", 1,
+                {"max_model_calls": 3, "max_output_tokens_per_trial": 10},
+                aux_mode="none",
+            )
+            pending = []
+            try:
+                async with ClientSession() as session:
+                    async def post():
+                        async with session.post(proxy.base + "/t/t-budget/v1/chat/completions", json={
+                            "model": "policy", "stream": False,
+                            "messages": [{"role": "user", "content": "hi"}],
+                        }) as resp:
+                            await resp.json()
+                            return resp.status
+
+                    pending = [asyncio.create_task(post()) for _ in range(3)]
+                    await asyncio.wait_for(all_admitted.wait(), timeout=1)
+                    trial = proxy.trials["t-budget"]
+                    self.assertLessEqual(
+                        trial.completion_tokens + trial.reserved_completion_tokens,
+                        trial.budget["max_output_tokens_per_trial"],
+                    )
+                    self.assertEqual(trial.reserved_completion_tokens, 10)
+                    self.assertEqual(sorted(allocations), [2, 4, 4])
+                    release.set()
+                    self.assertEqual(await asyncio.gather(*pending), [200, 200, 200])
+                trial = proxy.pop("t-budget")
+                self.assertEqual(trial.completion_tokens, 10)
+                self.assertEqual(trial.reserved_completion_tokens, 0)
+                self.assertEqual(trial.calls, 3)
+            finally:
+                release.set()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                await proxy.close()
+                await runner.cleanup()
+
+        asyncio.run(_run())
+
+    def test_proxy_refunds_reservations_on_error_and_cancellation(self):
+        class _Request:
+            def __init__(self, trial_id):
+                self.match_info = {"trial": trial_id}
+
+            async def json(self):
+                return {"messages": [{"role": "user", "content": "hi"}]}
+
+        class _ResponseContext:
+            def __init__(self, status, payload, entered=None, release=None):
+                self.status = status
+                self.payload = payload
+                self.entered = entered
+                self.release = release
+
+            async def __aenter__(self):
+                if self.entered is not None:
+                    self.entered.set()
+                    await self.release.wait()
+                return self
+
+            async def __aexit__(self, *_args):
+                return False
+
+            async def text(self):
+                return self.payload
+
+        class _Session:
+            def __init__(self, response):
+                self.response = response
+                self.allocations = []
+
+            def post(self, _url, json):
+                self.allocations.append(json["max_tokens"])
+                return self.response
+
+        async def _run():
+            sampling = {"temperature": 0.8, "top_p": 1.0, "enable_thinking": False,
+                        "max_output_tokens_per_call": 4}
+            proxy = CaptureProxy("http://upstream.invalid", sampling)
+            proxy.register("t-error", "base", 1, {"max_model_calls": 2, "max_output_tokens_per_trial": 4})
+
+            error_session = _Session(_ResponseContext(503, '{"error":"unavailable"}'))
+            proxy.session = error_session
+            response = await proxy.chat(_Request("t-error"))
+            trial = proxy.trials["t-error"]
+            self.assertEqual(response.status, 503)
+            self.assertEqual(error_session.allocations, [4])
+            self.assertEqual(trial.reserved_completion_tokens, 0)
+
+            success_payload = json.dumps({
+                "id": "chatcmpl-ok", "model": "base", "prompt_token_ids": [1],
+                "choices": [{"finish_reason": "stop", "token_ids": [2, 3, 4, 5],
+                             "logprobs": {"content": [{"logprob": -0.1}] * 4},
+                             "message": {"role": "assistant", "content": "ok"}}],
+                "usage": {"completion_tokens": 4},
+            })
+            success_session = _Session(_ResponseContext(200, success_payload))
+            proxy.session = success_session
+            response = await proxy.chat(_Request("t-error"))
+            self.assertEqual(response.status, 200)
+            self.assertEqual(success_session.allocations, [4])
+            self.assertEqual(trial.completion_tokens, 4)
+            self.assertEqual(trial.reserved_completion_tokens, 0)
+
+            entered = asyncio.Event()
+            release = asyncio.Event()
+            proxy.register("t-cancel", "base", 2, {"max_model_calls": 1, "max_output_tokens_per_trial": 4})
+            proxy.session = _Session(_ResponseContext(200, success_payload, entered, release))
+            task = asyncio.create_task(proxy.chat(_Request("t-cancel")))
+            await entered.wait()
+            cancel_trial = proxy.trials["t-cancel"]
+            self.assertEqual(cancel_trial.reserved_completion_tokens, 4)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertEqual(cancel_trial.completion_tokens, 0)
+            self.assertEqual(cancel_trial.reserved_completion_tokens, 0)
+
+        asyncio.run(_run())
+
     # ---- 5. Straggler-Aware Early-Cutoff Group Admission ----
     def test_early_cutoff_cancels_stragglers_without_group_bias(self):
         class FakeTask:
