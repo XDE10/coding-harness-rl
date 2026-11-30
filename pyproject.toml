@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "coding-harness-rl"
-version = "0.5.1"
+version = "0.5.2"
 description = "Single-GPU colocated Agentic RL (Dr.GRPO + Dual-Ratio TIS-Clip, Prefix-Merged Packing, 248-Module LoRA) for unmodified CLI coding harnesses (OpenCode, Pi, mini-swe-agent)"
 readme = "README.md"
 license = "Apache-2.0"
