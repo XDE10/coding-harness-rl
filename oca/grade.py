@@ -1,9 +1,8 @@
-"""Hidden-test grading in a resource-limited subprocess (single_file + multi-file repo_pytest).
+"""Hidden-test grading in a mandatory bubblewrap sandbox (single_file + repo_pytest).
 
-No Docker daemon required:
-- For `single_file`: runs an isolated Python worker receiving only inputs; expected outputs stay in parent.
-- For `repo_pytest`: copies the submitted workspace + hidden pytest suite into a fresh temp dir and executes
-  `pytest -q` as unprivileged `nobody` (on Linux/Colab) with CPU/RAM/FSIZE/NPROC rlimits.
+No Docker daemon required. Submitted Python receives only a copied workspace, read-only Python runtime,
+private PID/IPC/network namespaces, tmpfs scratch space, no capabilities, and resource limits. Grading
+fails closed with an infrastructure verdict when that boundary cannot be established.
 """
 import json
 import os
@@ -36,23 +35,184 @@ print(json.dumps(out, ensure_ascii=True, allow_nan=False))
 
 _PYTEST_SUMMARY_RE = re.compile(r"(\d+)\s+(passed|failed|error|errors|skipped|xfailed|xpassed)")
 
+_SANDBOX_WORK = "/workspace"
+_SANDBOX_PYTHON = "/opt/oca-python"
+_SANDBOX_READY = b"\x00oca-grader-sandbox-ready\x00\n"
+_SANDBOX_RUNNER = r'''
+import ctypes, os, resource, sys
+cpu_seconds = int(sys.argv[1])
+resource.setrlimit(resource.RLIMIT_CPU, (cpu_seconds, cpu_seconds))
+resource.setrlimit(resource.RLIMIT_AS, (2 << 30, 2 << 30))
+resource.setrlimit(resource.RLIMIT_FSIZE, (16 << 20, 16 << 20))
+try:
+    resource.setrlimit(resource.RLIMIT_NPROC, (64, 64))
+except (ValueError, OSError):
+    pass
+libc = ctypes.CDLL(None, use_errno=True)
+if libc.prctl(38, 1, 0, 0, 0) != 0:  # PR_SET_NO_NEW_PRIVS
+    raise OSError(ctypes.get_errno(), "PR_SET_NO_NEW_PRIVS failed")
+os.write(2, bytes.fromhex("006f63612d6772616465722d73616e64626f782d7265616479000a"))
+os.execv(sys.argv[2], sys.argv[2:])
+'''
 
-def _limits(cpu_seconds: int):
-    def apply():
-        import resource
-        resource.setrlimit(resource.RLIMIT_CPU, (cpu_seconds, cpu_seconds))
-        resource.setrlimit(resource.RLIMIT_AS, (2 << 30, 2 << 30))
-        resource.setrlimit(resource.RLIMIT_FSIZE, (16 << 20, 16 << 20))
+
+class GraderSandboxUnavailable(RuntimeError):
+    """Raised when the mandatory grader isolation boundary cannot be established."""
+
+
+def _is_within(path: Path, parent: Path) -> bool:
+    try:
+        path.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def _grader_runtime_roots() -> list[Path]:
+    """Return only the system/runtime trees needed to start the selected Python interpreter."""
+    candidates = [Path(p) for p in ("/usr", "/bin", "/lib", "/lib64", "/sbin")]
+    candidates += [Path(sys.base_prefix), Path(sys.base_exec_prefix)]
+
+    roots: list[Path] = []
+    for candidate in candidates:
         try:
-            resource.setrlimit(resource.RLIMIT_NPROC, (64, 64))
-        except (ValueError, OSError):
-            pass
-        os.setsid()
-        if os.geteuid() == 0:
-            os.setgroups([])
-            os.setgid(65534)
-            os.setuid(65534)
-    return apply
+            root = candidate.absolute()
+            exists = root.is_dir()
+        except OSError:
+            continue
+        if root == Path("/") or not exists:
+            continue
+        # Keep lexical aliases such as /lib64 even when they resolve beneath /usr; ELF loaders use them.
+        if any(root == existing or _is_within(root, existing) for existing in roots):
+            continue
+        roots = [existing for existing in roots if not _is_within(existing, root)]
+        roots.append(root)
+    return roots
+
+
+def _run_in_grader_sandbox(
+    py_exe: str | Path,
+    python_args: list[str],
+    *,
+    workspace: Path,
+    env: dict[str, str],
+    timeout: int,
+    cpu_seconds: int,
+    input_data: bytes | None = None,
+    venv_dir: str | Path | None = None,
+) -> subprocess.CompletedProcess:
+    """Run untrusted Python in a fresh, fail-closed bubblewrap security boundary."""
+    if not sys.platform.startswith("linux"):
+        raise GraderSandboxUnavailable("Linux is required for isolated grading")
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
+        raise GraderSandboxUnavailable("bubblewrap is not installed")
+
+    workspace = Path(workspace).resolve(strict=True)
+    host_python = Path(py_exe).absolute()
+    if not host_python.is_file():
+        raise GraderSandboxUnavailable(f"Python interpreter is unavailable: {host_python}")
+
+    python_bundle = None
+    bundle_python = None
+    if venv_dir:
+        lexical = Path(venv_dir).absolute()
+        candidate = lexical.resolve(strict=True)
+        if _is_within(host_python, lexical):
+            python_bundle = candidate
+            bundle_python = host_python.relative_to(lexical)
+        elif _is_within(host_python, candidate):
+            python_bundle = candidate
+            bundle_python = host_python.relative_to(candidate)
+    if python_bundle is None and sys.prefix != sys.base_prefix:
+        lexical = Path(sys.prefix).absolute()
+        candidate = lexical.resolve(strict=True)
+        if _is_within(host_python, lexical):
+            python_bundle = candidate
+            bundle_python = host_python.relative_to(lexical)
+        elif _is_within(host_python, candidate):
+            python_bundle = candidate
+            bundle_python = host_python.relative_to(candidate)
+    if python_bundle == Path("/"):
+        raise GraderSandboxUnavailable("refusing to mount the host root as a Python environment")
+
+    runtime_roots = _grader_runtime_roots()
+    resolved_python = host_python.resolve(strict=True)
+    interpreter_available = any(_is_within(resolved_python, root.resolve()) for root in runtime_roots)
+    if python_bundle is not None:
+        interpreter_available = interpreter_available or _is_within(resolved_python, python_bundle)
+    if not interpreter_available:
+        raise GraderSandboxUnavailable("Python interpreter is outside the approved runtime roots")
+
+    sandbox_python = str(host_python)
+    args = [
+        bwrap,
+        "--die-with-parent",
+        "--new-session",
+        "--unshare-user",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-net",
+        "--unshare-uts",
+        "--uid", "0",
+        "--gid", "0",
+        "--hostname", "oca-grader",
+        "--cap-drop", "ALL",
+    ]
+    for runtime_root in runtime_roots:
+        args += ["--ro-bind", str(runtime_root), str(runtime_root)]
+    for host_file in (
+        "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d",
+        "/etc/passwd", "/etc/group", "/etc/nsswitch.conf",
+    ):
+        if os.path.exists(host_file):
+            args += ["--ro-bind", host_file, host_file]
+    if python_bundle is not None:
+        args += ["--ro-bind", str(python_bundle), _SANDBOX_PYTHON]
+        sandbox_python = str(Path(_SANDBOX_PYTHON) / bundle_python)
+    args += [
+        "--proc", "/proc",
+        "--dev", "/dev",
+        "--tmpfs", "/tmp",
+        "--dir", "/home",
+        "--dir", "/home/grader",
+        "--dir", "/var",
+        "--tmpfs", "/var/tmp",
+        "--bind", str(workspace), _SANDBOX_WORK,
+        "--chdir", _SANDBOX_WORK,
+        "--",
+        sandbox_python, "-I", "-B", "-c", _SANDBOX_RUNNER,
+        str(cpu_seconds), sandbox_python, *python_args,
+    ]
+    child_env = dict(env)
+    child_env.update({
+        "HOME": "/home/grader",
+        "TMPDIR": "/tmp",
+        "PATH": f"{Path(sandbox_python).parent}:/usr/local/bin:/usr/bin:/bin",
+    })
+    if python_bundle is not None:
+        child_env["VIRTUAL_ENV"] = _SANDBOX_PYTHON
+    else:
+        child_env.pop("VIRTUAL_ENV", None)
+
+    try:
+        proc = subprocess.run(
+            args,
+            input=input_data,
+            capture_output=True,
+            timeout=timeout,
+            cwd="/",
+            env=child_env,
+        )
+    except subprocess.TimeoutExpired:
+        raise
+    except OSError as exc:
+        raise GraderSandboxUnavailable(str(exc)) from exc
+    if _SANDBOX_READY not in proc.stderr:
+        detail = proc.stderr.decode(errors="replace")[-500:].strip()
+        raise GraderSandboxUnavailable(detail or f"bubblewrap exited with status {proc.returncode}")
+    stderr = proc.stderr.replace(_SANDBOX_READY, b"", 1)
+    return subprocess.CompletedProcess(proc.args, proc.returncode, proc.stdout, stderr)
 
 
 def _result(status, started, **extra):
@@ -67,19 +227,19 @@ def grade_source(grader_dir: Path, source: str, timeout=10):
         return _result("test_error", started, detail="submission too large", passed=0, total=len(cases))
     request = json.dumps({"function": spec["function"], "inputs": [c["args"] for c in cases]}).encode()
     with tempfile.TemporaryDirectory(prefix="oca-grade-") as tmp:
-        if os.name != "nt":
-            os.chmod(tmp, 0o755)
         path = Path(tmp) / "solution.py"
         path.write_text(source, encoding="utf-8")
-        if os.name != "nt":
-            path.chmod(0o444)
-        env = {"SYSTEMROOT": os.environ.get("SYSTEMROOT", r"C:\Windows")} if os.name == "nt" else {"PATH": "/usr/bin:/bin"}
         try:
-            proc = subprocess.run([sys.executable, "-I", "-B", "-c", WORKER, str(path)], input=request,
-                                  capture_output=True, timeout=timeout, cwd=tmp, env=env,
-                                  preexec_fn=None if os.name == "nt" else _limits(timeout))
+            proc = _run_in_grader_sandbox(
+                sys.executable,
+                ["-I", "-B", "-c", WORKER, f"{_SANDBOX_WORK}/solution.py"],
+                workspace=Path(tmp), env={}, timeout=timeout, cpu_seconds=timeout, input_data=request,
+            )
         except subprocess.TimeoutExpired:
             return _result("test_timeout", started, passed=0, total=len(cases))
+        except GraderSandboxUnavailable as exc:
+            return _result("test_error", started, detail=f"grader sandbox unavailable: {exc}",
+                           grade_infra_error=True, passed=0, total=len(cases))
     out, err = proc.stdout.decode(errors="replace"), proc.stderr.decode(errors="replace")[-2000:]
     if proc.returncode:
         return _result("test_error", started, detail=f"exit {proc.returncode}", stderr=err, passed=0, total=len(cases))
@@ -149,46 +309,36 @@ def grade_repo(grader_dir: Path, work_dir: Path, timeout: int = 15, tests_subdir
         _safe_copy_tree(work_dir, tmp_p)
         hidden_dst = tmp_p / "_oca_hidden_tests"
         shutil.copytree(hidden_src, hidden_dst)
-        if os.name != "nt":
-            os.chmod(tmp_p, 0o755)
-            for r, ds, fs in os.walk(tmp_p):
-                os.chmod(r, 0o755)
-                for fn in fs:
-                    os.chmod(os.path.join(r, fn), 0o644)
-
-        py_paths = [str(tmp_p)]
+        py_paths = [_SANDBOX_WORK]
         if (tmp_p / "src").is_dir():
-            py_paths.insert(0, str(tmp_p / "src"))
+            py_paths.insert(0, f"{_SANDBOX_WORK}/src")
         env = {
-            "PYTHONPATH": os.pathsep.join(py_paths),
+            "PYTHONPATH": ":".join(py_paths),
             "PYTHONDONTWRITEBYTECODE": "1",
         }
         if not venv_dir:
             env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
         py_exe = sys.executable
+        sandbox_venv = None
         if venv_dir:
-            cand = Path(venv_dir) / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+            cand = Path(venv_dir) / "bin/python"
             if cand.is_file():
                 py_exe = str(cand)
-                env["VIRTUAL_ENV"] = str(venv_dir)
-        if os.name == "nt":
-            for k in ("SYSTEMROOT", "TEMP", "TMP", "PATH"):
-                if k in os.environ:
-                    env[k] = os.environ[k]
-        else:
-            path_head = f"{Path(py_exe).parent}:" if venv_dir else ""
-            env["PATH"] = f"{path_head}/usr/local/bin:/usr/bin:/bin"
+                sandbox_venv = venv_dir
 
-        cmd = [py_exe, "-B", "-m", "pytest", "-q", "--tb=short",
+        cmd = ["-B", "-m", "pytest", "-q", "--tb=short",
                "-o", "cache_dir=/tmp/oca_pytest_cache_unused", "-p", "no:cacheprovider",
-               str(hidden_dst)]
+               f"{_SANDBOX_WORK}/_oca_hidden_tests"]
         try:
-            proc = subprocess.run(
-                cmd, capture_output=True, timeout=timeout, cwd=tmp_p, env=env,
-                preexec_fn=None if os.name == "nt" else _limits(timeout),
+            proc = _run_in_grader_sandbox(
+                py_exe, cmd, workspace=tmp_p, env=env, timeout=timeout, cpu_seconds=timeout,
+                venv_dir=sandbox_venv,
             )
         except subprocess.TimeoutExpired:
             return _result("test_timeout", started, passed=0, total=0)
+        except GraderSandboxUnavailable as exc:
+            return _result("test_error", started, detail=f"grader sandbox unavailable: {exc}",
+                           grade_infra_error=True, passed=0, total=0)
 
     out = proc.stdout.decode(errors="replace")
     err = proc.stderr.decode(errors="replace")[-2000:]
@@ -215,6 +365,7 @@ _GRADER_INFRA_DETAILS = (
     "no django test labels",
     "no pytest targets",
     "bare test names without test_files",
+    "grader sandbox unavailable:",
     "grader_exception:",
 )
 

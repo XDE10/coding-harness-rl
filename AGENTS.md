@@ -16,7 +16,7 @@ All scripts work out of the box and respect environment variables defined in `oc
 | Goal | Command | Requirements |
 | --- | --- | --- |
 | **Install (CPU / Dev)** | `pip install -e .` | Python >= 3.11 (Linux / macOS / Windows) |
-| **Verify (CI Gate)** | `bash scripts/verify.sh` | CPU only. Install CPU PyTorch to run gradient checks. |
+| **Verify (CI Gate)** | `bash scripts/verify.sh` | Linux + working bubblewrap; install CPU PyTorch to run gradient checks. |
 | **Provision GPU Node** | `bash scripts/setup_gpu.sh` | Linux with working bubblewrap + 80–96 GB GPU + Node.js >= 20.6 and npm. Root also requires an unprivileged `agent` user. |
 | **Paired Evaluation** | `bash scripts/run_eval.sh` | Linux GPU (auto-downloads `soup_v5_pi_qr_svd` if missing; supports `HARNESS=pi\|opencode\|mini_swe`, `SPLIT=heldout\|swe_verified`) |
 | **50-Step RL Training** | `bash scripts/run_train.sh` | Linux GPU (supports `HARNESS=pi\|opencode`, `STEPS=50`, `LORA_SEED=2026`, `ROLLOUT_SEED=42`, `LOSS_MODE=tis_clip\|gspo\|cispo`) |
@@ -40,7 +40,7 @@ Never hardcode `/content/...` or user-specific paths in code or configs. Use `oc
 - `oca/paths.py`: Portable path, model, and CLI binary resolution.
 - `oca/proxy.py`: `CaptureProxy` sitting between CLI harness and vLLM; captures engine-native `prompt_token_ids`, `completion_token_ids`, `processed_logprobs`, replays SSE to the CLI, enforces per-trial output/call budgets, and performs in-the-loop `SafeProxy` command interception.
 - `oca/rollout.py`: Isolated trial execution (`bwrap` mount/PID/IPC sandbox + unprivileged `agent` UID + CRLF->LF copy guard + `_collect_unified_diff` excluding `TASK.md` and `*.egg-info`/`build`/`dist`).
-- `oca/grade.py`: Hidden verifier (`nobody` subprocess, `0700` hidden test dirs, `clean_tests` restore, `rlimits`).
+- `oca/grade.py`: Hidden verifier (fail-closed bubblewrap user/mount/PID/IPC/network sandbox, read-only runtime, private writable grade tree, `no_new_privs`, `rlimits`).
 - `oca/reward.py`: Correctness + light joint turn/token efficiency bonus (`eff_w=0.05`) + zero-tolerance hard zeroing on `SEVERE_FLAGS` (including `safe_proxy_intercepted`).
 - `oca/train.py`: Single-GPU colocated RL/RFT trainer (vLLM `/sleep?level=1` -> PyTorch backward -> `/wake_up` -> `/v1/load_lora_adapter`), `pack_trajectory_segments` prefix-merged multi-turn packing, `2048`-token exact chunked LM-head backward with minibatch-global token denominator, `Dr.GRPO`, Dual-Ratio `TIS-Clip`, `GSPO`, `CISPO`, and `collect_groups_early_cutoff`.
 - `oca/eval.py`: Multi-seed paired evaluation, cluster bootstrap CI, task-level permutation test, Holm-Bonferroni correction, failure taxonomy, and standard `predictions_*.jsonl` export for official SWE-bench Docker grading.

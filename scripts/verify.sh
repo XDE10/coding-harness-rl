@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-click local CPU verification (Linux / macOS / Windows Git Bash).
+# One-click local CPU verification (Linux with working bubblewrap).
 # Runs all unit tests (zero GPU required) and the 10-attack anti-hack regression suite.
 set -euo pipefail
 

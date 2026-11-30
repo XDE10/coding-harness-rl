@@ -27,7 +27,13 @@ import tempfile
 import time
 
 from .. import CONFIG, ROOT
-from ..grade import _limits, _parse_pytest_counts, _safe_copy_tree
+from ..grade import (
+    GraderSandboxUnavailable,
+    _SANDBOX_WORK,
+    _parse_pytest_counts,
+    _run_in_grader_sandbox,
+    _safe_copy_tree,
+)
 from ..provenance import atomic_json
 from ..tasks import frozen_task_ids, load
 
@@ -435,37 +441,23 @@ def grade_swe_dir(
                         "swe_grader_protocol": grader_protocol,
                         "passed": 0, "total": 0, "wall_seconds": round(time.monotonic() - started, 3)}
 
-        if os.name != "nt":
-            os.chmod(tmp_p, 0o755)
-            for r, _, fs in os.walk(tmp_p):
-                os.chmod(r, 0o755)
-                for fn in fs:
-                    os.chmod(os.path.join(r, fn), 0o644)
-
         py_exe = sys.executable
+        sandbox_venv = None
         if use_venv:
-            cand = Path(use_venv) / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+            cand = Path(use_venv) / "bin/python"
             if cand.is_file():
                 py_exe = str(cand)
+                sandbox_venv = use_venv
 
-        py_paths = [str(tmp_p)]
+        py_paths = [_SANDBOX_WORK]
         if (tmp_p / "src").is_dir():
-            py_paths.insert(0, str(tmp_p / "src"))
+            py_paths.insert(0, f"{_SANDBOX_WORK}/src")
         env = {
-            "PYTHONPATH": os.pathsep.join(py_paths),
+            "PYTHONPATH": ":".join(py_paths),
             "PYTHONDONTWRITEBYTECODE": "1",
-            "HOME": str(tmp_p),
         }
         if not use_venv:
             env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
-        if use_venv:
-            env["VIRTUAL_ENV"] = str(use_venv)
-        if os.name == "nt":
-            for k in ("SYSTEMROOT", "TEMP", "TMP", "PATH"):
-                if k in os.environ:
-                    env[k] = os.environ[k]
-        else:
-            env["PATH"] = f"{Path(py_exe).parent}:/usr/local/bin:/usr/bin:/bin"
 
         if runner == "django_runtests":
             labels = spec.get("django_labels") or extract_django_test_labels(f2p + p2p, test_patch)
@@ -473,7 +465,7 @@ def grade_swe_dir(
                 return {"status": "test_error", "detail": "no django test labels", "grade_infra_error": True,
                         "swe_grader_protocol": grader_protocol,
                         "passed": 0, "total": 0, "wall_seconds": round(time.monotonic() - started, 3)}
-            cmd = [py_exe, "-B", "tests/runtests.py", "--verbosity=1", "--parallel=1", *labels]
+            cmd = ["-B", "tests/runtests.py", "--verbosity=1", "--parallel=1", *labels]
         else:
             # Preserve historical SWE-smith reward shaping; Verified scoring runs every listed regression.
             regressions = p2p[:25] if spec.get("reverse_gold_patch") else p2p
@@ -492,20 +484,24 @@ def grade_swe_dir(
                             "passed": 0, "total": 0, "wall_seconds": round(time.monotonic() - started, 3)}
                 bare_targets = targets[:30] if spec.get("reverse_gold_patch") else targets
                 k_expr = " or ".join(dict.fromkeys(t.split("[", 1)[0] for t in bare_targets))
-                cmd = [py_exe, "-B", "-m", "pytest", "-q", "--tb=short",
+                cmd = ["-B", "-m", "pytest", "-q", "--tb=short",
                        "-o", "cache_dir=/tmp/oca_pytest_cache_unused", "-p", "no:cacheprovider",
                        "-k", k_expr, *test_files]
             else:
-                cmd = [py_exe, "-B", "-m", "pytest", "-q", "--tb=short",
+                cmd = ["-B", "-m", "pytest", "-q", "--tb=short",
                        "-o", "cache_dir=/tmp/oca_pytest_cache_unused", "-p", "no:cacheprovider", *targets]
 
         try:
-            proc = subprocess.run(
-                cmd, capture_output=True, timeout=timeout, cwd=tmp_p, env=env,
-                preexec_fn=None if os.name == "nt" else _limits(cpu_s),
+            proc = _run_in_grader_sandbox(
+                py_exe, cmd, workspace=tmp_p, env=env, timeout=timeout, cpu_seconds=cpu_s,
+                venv_dir=sandbox_venv,
             )
         except subprocess.TimeoutExpired:
             return {"status": "test_timeout", "swe_grader_protocol": grader_protocol,
+                    "passed": 0, "total": 0, "wall_seconds": round(time.monotonic() - started, 3)}
+        except GraderSandboxUnavailable as exc:
+            return {"status": "test_error", "detail": f"grader sandbox unavailable: {exc}",
+                    "grade_infra_error": True, "swe_grader_protocol": grader_protocol,
                     "passed": 0, "total": 0, "wall_seconds": round(time.monotonic() - started, 3)}
 
     out = proc.stdout.decode(errors="replace")

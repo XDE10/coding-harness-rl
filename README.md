@@ -17,7 +17,7 @@ Train Qwen3.5-9B to fix code in unmodified Pi and OpenCode on a single GPU. One 
 
 ## Quick start
 
-Clone and run these commands from the repository root. CPU verification needs Python 3.11 or later, Git and Bash (Git Bash on Windows).
+Clone and run these commands from the repository root. Full verification needs Linux with working bubblewrap, Python 3.11 or later, Git and Bash; grading fails closed when the sandbox is unavailable.
 
 ```bash
 git clone --depth 1 https://github.com/XDE10/coding-harness-rl.git
@@ -72,7 +72,7 @@ Coding Harness RL is an independent project inspired by [Hugging Face Harness Ad
 
 ## 快速开始
 
-克隆后从仓库根目录运行。CPU 验证需要 Python 3.11 或更高版本、Git 和 Bash（Windows 使用 Git Bash）。
+克隆后从仓库根目录运行。完整验证需要 Linux、可用的 bubblewrap、Python 3.11 或更高版本、Git 和 Bash；沙箱不可用时评分会安全失败。
 
 ```bash
 git clone --depth 1 https://github.com/XDE10/coding-harness-rl.git

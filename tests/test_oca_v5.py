@@ -5,6 +5,7 @@ import asyncio
 import json
 import math
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -657,6 +658,107 @@ class TestOcaV5(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "requires working Linux bubblewrap"):
                 rollout_isolation({"rollout": {"require_bwrap": True}})
             self.assertFalse(rollout_isolation({"rollout": {"require_bwrap": False}})[0])
+
+    def test_grader_sandbox_command_closes_host_boundaries(self):
+        import oca.grade as grade_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            workspace = root / "workspace"
+            runtime = root / "runtime"
+            python = runtime / "bin" / "python"
+            workspace.mkdir()
+            python.parent.mkdir(parents=True)
+            python.write_bytes(b"python")
+            completed = subprocess.CompletedProcess(
+                [], 0, b"ok", grade_mod._SANDBOX_READY + b"child stderr",
+            )
+            with patch.object(grade_mod.sys, "platform", "linux"), \
+                 patch.object(grade_mod.shutil, "which", return_value="/usr/bin/bwrap"), \
+                 patch.object(grade_mod, "_grader_runtime_roots", return_value=[Path("/usr")]), \
+                 patch.object(grade_mod.subprocess, "run", return_value=completed) as run:
+                proc = grade_mod._run_in_grader_sandbox(
+                    python, ["-m", "pytest"], workspace=workspace,
+                    env={"PYTHONPATH": "/workspace"}, timeout=7, cpu_seconds=5,
+                    venv_dir=runtime,
+                )
+
+            command = run.call_args.args[0]
+            for boundary in (
+                "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-net",
+                "--unshare-uts", "--cap-drop", "--proc", "--dev", "--tmpfs",
+            ):
+                self.assertIn(boundary, command)
+            self.assertEqual(command.count("--bind"), 1)
+            bind_at = command.index("--bind")
+            self.assertEqual(command[bind_at + 1:bind_at + 3], [str(workspace.resolve()), "/workspace"])
+            self.assertIn(["--ro-bind", str(runtime.resolve()), "/opt/oca-python"],
+                          [command[i:i + 3] for i in range(len(command) - 2)])
+            self.assertNotIn("/", [command[i + 1] for i, value in enumerate(command[:-1]) if value == "--ro-bind"])
+            self.assertIn("prctl(38, 1, 0, 0, 0)", grade_mod._SANDBOX_RUNNER)
+            self.assertEqual(run.call_args.kwargs["env"]["HOME"], "/home/grader")
+            self.assertEqual(run.call_args.kwargs["env"]["VIRTUAL_ENV"], "/opt/oca-python")
+            self.assertEqual(proc.stderr, b"child stderr")
+
+    def test_grader_missing_sandbox_fails_without_host_execution(self):
+        import oca.grade as grade_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            grader = Path(td)
+            (grader / "cases.json").write_text(json.dumps({
+                "function": "add", "cases": [{"id": "one", "args": [1, 2], "value": 3}],
+            }), encoding="utf-8")
+            with patch.object(grade_mod.sys, "platform", "linux"), \
+                 patch.object(grade_mod.shutil, "which", return_value=None), \
+                 patch.object(grade_mod.subprocess, "run") as host_run:
+                result = grade_mod.grade_source(grader, "def add(a, b): return a + b")
+            self.assertEqual(result["status"], "test_error")
+            self.assertTrue(result["grade_infra_error"])
+            self.assertIn("grader sandbox unavailable", result["detail"])
+            host_run.assert_not_called()
+
+    def test_single_file_grading_preserves_results_through_sandbox(self):
+        import oca.grade as grade_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            grader = Path(td)
+            (grader / "cases.json").write_text(json.dumps({
+                "function": "add", "cases": [{"id": "one", "args": [1, 2], "value": 3}],
+            }), encoding="utf-8")
+            completed = subprocess.CompletedProcess([], 0, b'[{"value": 3}]', b"")
+            with patch.object(grade_mod, "_run_in_grader_sandbox", return_value=completed) as sandbox:
+                result = grade_mod.grade_source(grader, "def add(a, b): return a + b")
+            self.assertEqual((result["status"], result["passed"], result["total"]), ("pass", 1, 1))
+            self.assertEqual(json.loads(sandbox.call_args.kwargs["input_data"])["inputs"], [[1, 2]])
+            self.assertIn("/workspace/solution.py", sandbox.call_args.args[1])
+
+    def test_repository_graders_preserve_results_through_sandbox(self):
+        import oca.grade as grade_mod
+        import oca.benchmarks.swe_verified as swe_mod
+
+        completed = subprocess.CompletedProcess([], 0, b"1 passed in 0.01s\n", b"")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            grader, work = root / "grader", root / "work"
+            (grader / "tests_hidden").mkdir(parents=True)
+            work.mkdir()
+            (work / "module.py").write_text("VALUE = 1\n", encoding="utf-8")
+            (grader / "tests_hidden" / "test_value.py").write_text(
+                "from module import VALUE\ndef test_value(): assert VALUE == 1\n", encoding="utf-8",
+            )
+            with patch.object(grade_mod, "_run_in_grader_sandbox", return_value=completed) as sandbox:
+                result = grade_mod.grade_repo(grader, work)
+            self.assertEqual((result["status"], result["passed"], result["total"]), ("pass", 1, 1))
+            self.assertIn("/workspace/_oca_hidden_tests", sandbox.call_args.args[1])
+
+            (grader / "swe_spec.json").write_text(json.dumps({
+                "fail_to_pass": ["test_value.py::test_value"], "pass_to_pass": [],
+            }), encoding="utf-8")
+            (work / "test_value.py").write_text("def test_value(): assert True\n", encoding="utf-8")
+            with patch.object(swe_mod, "_run_in_grader_sandbox", return_value=completed) as sandbox:
+                result = swe_mod.grade_swe_dir(grader, work)
+            self.assertEqual((result["status"], result["passed"], result["total"]), ("pass", 1, 1))
+            self.assertIn("test_value.py::test_value", sandbox.call_args.args[1])
 
     @unittest.skipUnless(HAS_TORCH, "torch required for LM-head integration check")
     def test_lm_head_chunk_gradients_match_full_trajectory_objective(self):
