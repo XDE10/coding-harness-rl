@@ -103,7 +103,7 @@ class IsolatedGradingTests(unittest.TestCase):
         )
         candidate = SimpleNamespace(call=lambda *_args: {"value": 2})
         with chdir(self.tmp.name), patch("oca._isolated_grading.make_submission", return_value=candidate), \
-                patch.dict(os.environ, {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}):
+                patch.dict(os.environ, {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTEST_ADDOPTS": "--capture=sys"}):
             result = _run_controller(str(isolated), self.work, None, 5, 5)
         self.assertEqual((result["status"], result["passed"], result["total"], result["skipped"]),
                          ("fail", 1, 2, 1))
