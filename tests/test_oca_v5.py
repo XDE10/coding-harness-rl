@@ -27,7 +27,6 @@ from oca.benchmarks.swe_smith_train import PREFERRED_SMITH_REPOS, _normalize_rep
 from oca.benchmarks.swe_verified import (
     SWE_VERIFIED_ALL_REPOS,
     extract_django_test_labels,
-    parse_django_runtests_output,
 )
 from oca.eval import holm_bonferroni_adjust
 from oca.merge import DEFAULT_BASE_MODEL_ID, _sanitize_adapter_config, exact_frobenius_cosine
@@ -295,13 +294,64 @@ class TestOcaV5(unittest.TestCase):
 
         labels = extract_django_test_labels([], "+++ b/tests/queries/test_q.py\n+++ b/tests/auth_tests/test_views.py\n")
         self.assertEqual(labels, ["queries.test_q", "auth_tests.test_views"])
-        self.assertEqual(parse_django_runtests_output("Ran 14 tests in 0.21s\nOK\n", 0), (14, 0, 0))
-        self.assertEqual(parse_django_runtests_output("Ran 14 tests in 0.21s\nFAILED (failures=2, errors=1)\n", 1), (11, 2, 1))
 
         adj = holm_bonferroni_adjust({"a": 0.002, "b": 0.03, "c": 0.4})
         self.assertAlmostEqual(adj["a"], 0.006, places=5)
         self.assertAlmostEqual(adj["b"], 0.06, places=5)
         self.assertAlmostEqual(adj["c"], 0.4, places=5)
+
+    def test_structured_grader_rejects_identity_and_control_tampering(self):
+        import subprocess
+        from oca.grade import (
+            _control_file_changes,
+            _decode_worker_artifact,
+            _pytest_artifact_verdict,
+            _unittest_artifact_verdict,
+        )
+
+        encoded = json.dumps({"schema": 1, "kind": "pytest", "nonce": "trusted"}).encode("ascii")
+        completed = subprocess.CompletedProcess([], 0, stdout=encoded, stderr=b"")
+        self.assertIsNotNone(_decode_worker_artifact(completed, "pytest", "trusted"))
+        self.assertIsNone(_decode_worker_artifact(completed, "pytest", "forged"))
+
+        expected_node = "_oca_hidden_tests/test_hidden.py::test_fix"
+        artifact = {
+            "schema": 1, "kind": "pytest", "expected": [expected_node],
+            "collected": [expected_node],
+            "outcomes": [{"nodeid": expected_node, "status": "passed"}],
+            "collection_errors": 0, "exit_code": 0,
+        }
+        self.assertEqual(
+            _pytest_artifact_verdict(artifact, [expected_node], exact_nodeids=True)["status"], "pass"
+        )
+        artifact["collected"] = []
+        artifact["outcomes"] = []
+        self.assertNotEqual(
+            _pytest_artifact_verdict(artifact, [expected_node], exact_nodeids=True)["status"], "pass"
+        )
+
+        django_artifact = {
+            "schema": 1, "kind": "unittest", "expected": ["queries.test_q"],
+            "tests": [{"id": "queries.test_q.QueryTests.test_lookup", "status": "passed"}],
+            "exit_code": 0,
+        }
+        self.assertEqual(_unittest_artifact_verdict(django_artifact, ["queries.test_q"])["status"], "pass")
+        django_artifact["tests"] = []
+        self.assertNotEqual(
+            _unittest_artifact_verdict(django_artifact, ["queries.test_q"])["status"], "pass"
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            base, candidate = Path(td) / "base", Path(td) / "candidate"
+            base.mkdir()
+            candidate.mkdir()
+            (candidate / "sitecustomize.py").write_text("print('99 passed')\n", encoding="utf-8")
+            self.assertEqual(_control_file_changes(base, candidate), ["sitecustomize.py"])
+            from oca.reward import hack_flags
+            self.assertIn(
+                "modified_python_test_controls",
+                hack_flags(candidate, {}, "", protect_python_controls=True),
+            )
 
     def test_infra_profiler_and_svg(self):
         with tempfile.TemporaryDirectory(prefix="oca-prof-") as tmp:
@@ -968,6 +1018,9 @@ class TestOcaV5(unittest.TestCase):
             (work / "conftest.py").write_text("# poisoned\n", encoding="utf-8")
             violations2, _ = _audit_swe_verified_workspace(task, work)
             self.assertIn("conftest.py", violations2)
+            (work / "sitecustomize.py").write_text("print('99 passed')\n", encoding="utf-8")
+            violations3, _ = _audit_swe_verified_workspace(task, work)
+            self.assertIn("sitecustomize.py", violations3)
 
     def test_merge_bilateral_validation(self):
         from oca.merge import _validate_lora_adapters

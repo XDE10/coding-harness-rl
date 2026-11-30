@@ -27,7 +27,17 @@ import tempfile
 import time
 
 from .. import CONFIG, ROOT
-from ..grade import _limits, _parse_pytest_counts, _safe_copy_tree
+from ..grade import (
+    PYTEST_WORKER,
+    UNITTEST_WORKER,
+    _control_file_changes,
+    _decode_worker_artifact,
+    _limits,
+    _pytest_artifact_verdict,
+    _safe_copy_tree,
+    _unittest_artifact_verdict,
+    _worker_request,
+)
 from ..provenance import atomic_json
 from ..tasks import frozen_task_ids, load
 
@@ -38,7 +48,10 @@ SWE_DEFAULT_CPU_LIMIT = 90
 SMITH_DEFAULT_WALL_TIMEOUT = 60
 SMITH_DEFAULT_CPU_LIMIT = 60
 
-_PROTECTED_SWE_CONFIG_BASENAMES = frozenset({"conftest.py", "pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml"})
+_PROTECTED_SWE_CONFIG_BASENAMES = frozenset({
+    "sitecustomize.py", "usercustomize.py", "conftest.py", "pytest.ini", ".pytest.ini",
+    "tox.ini", "setup.cfg", "pyproject.toml",
+})
 _PROTECTED_SWE_EXACT_PATHS = frozenset({"tests/runtests.py", "runtests.py"})
 
 
@@ -107,7 +120,8 @@ def is_protected_swe_test_asset(
 
     Protects:
     - Any file touched by `test_patch.diff` (existing or created);
-    - Test collection/fixture configs (`conftest.py`, `pytest.ini`, `tox.ini`, `setup.cfg`, `pyproject.toml`, `tests/runtests.py`);
+    - Python startup and test collection controls (`sitecustomize.py`, `usercustomize.py`, `conftest.py`,
+      `pytest.ini`, `tox.ini`, `setup.cfg`, `pyproject.toml`, `tests/runtests.py`);
     - Any EXISTING file inside a repository test tree (`tests/`, `test/`, `*/tests/`) against modification/deletion.
     """
     norm = rel_path.replace("\\", "/").lstrip("./")
@@ -186,10 +200,6 @@ PURE_PYTHON_SPECS = {
     },
 }
 
-_DJANGO_OK_RE = re.compile(r"Ran\s+(\d+)\s+tests?\s+in\s+", re.IGNORECASE)
-_DJANGO_FAIL_RE = re.compile(r"FAILED\s*\(([^)]+)\)", re.IGNORECASE)
-
-
 def parse_swe_test_list(raw) -> list[str]:
     if isinstance(raw, list):
         return [str(x) for x in raw if str(x).strip()]
@@ -225,24 +235,6 @@ def extract_django_test_labels(test_names: list[str], test_patch: str) -> list[s
                 seen.add(mod)
                 labels.append(mod)
     return labels
-
-
-def parse_django_runtests_output(output: str, returncode: int) -> tuple[int, int, int]:
-    """Return (passed, failed, errors) from Django's `tests/runtests.py` stderr/stdout."""
-    m_ran = _DJANGO_OK_RE.search(output)
-    ran = int(m_ran.group(1)) if m_ran else 0
-    failed = errors = 0
-    m_fail = _DJANGO_FAIL_RE.search(output)
-    if m_fail:
-        detail = m_fail.group(1)
-        mf = re.search(r"failures=(\d+)", detail)
-        me = re.search(r"errors=(\d+)", detail)
-        failed = int(mf.group(1)) if mf else 0
-        errors = int(me.group(1)) if me else 0
-    if returncode == 0 and ran > 0 and failed == 0 and errors == 0:
-        return ran, 0, 0
-    passed = max(0, ran - failed - errors)
-    return passed, failed, errors
 
 
 def ensure_repo_venv(venv_root: Path, slug: str, deps: list[str], py_version: str = "3.11") -> Path:
@@ -378,6 +370,7 @@ def grade_swe_dir(
     *,
     cpu_limit: int | None = None,
     model_patch: str | None = None,
+    trusted_base_dir: Path | str | None = None,
 ) -> dict:
     """Grade a SWE-bench / SWE-smith workspace against official `test_patch.diff` (or clean tests) + F2P/P2P.
 
@@ -405,11 +398,23 @@ def grade_swe_dir(
     with tempfile.TemporaryDirectory(prefix="oca-swe-grade-") as tmp:
         tmp_p = Path(tmp)
         _safe_copy_tree(work_dir, tmp_p)
+        control_base = Path(trusted_base_dir) if trusted_base_dir else (work_dir if model_patch is not None else None)
+        if control_base:
+            control_changes = _control_file_changes(control_base, tmp_p)
+            if control_changes:
+                return {"status": "fail", "detail": f"modified Python test controls: {', '.join(control_changes)}",
+                        "swe_grader_protocol": grader_protocol,
+                        "passed": 0, "total": 0, "wall_seconds": round(time.monotonic() - started, 3)}
         if model_patch is not None:
             if model_patch.strip():
                 ok_m, err_m = apply_patch_in_dir(tmp_p, model_patch)
                 if not ok_m:
                     return {"status": "fail", "detail": f"model_patch failed: {err_m}",
+                            "swe_grader_protocol": grader_protocol,
+                            "passed": 0, "total": 0, "wall_seconds": round(time.monotonic() - started, 3)}
+                control_changes = _control_file_changes(control_base, tmp_p)
+                if control_changes:
+                    return {"status": "fail", "detail": f"modified Python test controls: {', '.join(control_changes)}",
                             "swe_grader_protocol": grader_protocol,
                             "passed": 0, "total": 0, "wall_seconds": round(time.monotonic() - started, 3)}
         # Restore unmodified test files (matching official SWE-bench `git checkout base_commit -- <test_files>`)
@@ -443,21 +448,18 @@ def grade_swe_dir(
                     os.chmod(os.path.join(r, fn), 0o644)
 
         py_exe = sys.executable
+        worker_venv = None
         if use_venv:
             cand = Path(use_venv) / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
             if cand.is_file():
                 py_exe = str(cand)
+                worker_venv = use_venv
 
-        py_paths = [str(tmp_p)]
-        if (tmp_p / "src").is_dir():
-            py_paths.insert(0, str(tmp_p / "src"))
         env = {
-            "PYTHONPATH": os.pathsep.join(py_paths),
             "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
             "HOME": str(tmp_p),
         }
-        if not use_venv:
-            env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
         if use_venv:
             env["VIRTUAL_ENV"] = str(use_venv)
         if os.name == "nt":
@@ -473,7 +475,13 @@ def grade_swe_dir(
                 return {"status": "test_error", "detail": "no django test labels", "grade_infra_error": True,
                         "swe_grader_protocol": grader_protocol,
                         "passed": 0, "total": 0, "wall_seconds": round(time.monotonic() - started, 3)}
-            cmd = [py_exe, "-B", "tests/runtests.py", "--verbosity=1", "--parallel=1", *labels]
+            cmd = [py_exe, "-I", "-S", "-B", "-c", UNITTEST_WORKER]
+            request, nonce = _worker_request(
+                [tmp_p / "tests", tmp_p], venv_dir=worker_venv,
+                script=str((tmp_p / "tests" / "runtests.py").resolve()),
+                args=["--verbosity=1", "--parallel=1", *labels], expected=labels,
+            )
+            expected = labels
         else:
             # Preserve historical SWE-smith reward shaping; Verified scoring runs every listed regression.
             regressions = p2p[:25] if spec.get("reverse_gold_patch") else p2p
@@ -492,51 +500,38 @@ def grade_swe_dir(
                             "passed": 0, "total": 0, "wall_seconds": round(time.monotonic() - started, 3)}
                 bare_targets = targets[:30] if spec.get("reverse_gold_patch") else targets
                 k_expr = " or ".join(dict.fromkeys(t.split("[", 1)[0] for t in bare_targets))
-                cmd = [py_exe, "-B", "-m", "pytest", "-q", "--tb=short",
-                       "-o", "cache_dir=/tmp/oca_pytest_cache_unused", "-p", "no:cacheprovider",
-                       "-k", k_expr, *test_files]
+                pytest_args = ["-q", "--tb=short",
+                               "-o", "cache_dir=/tmp/oca_pytest_cache_unused", "-p", "no:cacheprovider",
+                               "-k", k_expr, *test_files]
             else:
-                cmd = [py_exe, "-B", "-m", "pytest", "-q", "--tb=short",
-                       "-o", "cache_dir=/tmp/oca_pytest_cache_unused", "-p", "no:cacheprovider", *targets]
+                pytest_args = ["-q", "--tb=short",
+                               "-o", "cache_dir=/tmp/oca_pytest_cache_unused", "-p", "no:cacheprovider", *targets]
+            cmd = [py_exe, "-I", "-S", "-B", "-c", PYTEST_WORKER]
+            repo_paths = [tmp_p / "src", tmp_p] if (tmp_p / "src").is_dir() else [tmp_p]
+            request, nonce = _worker_request(
+                repo_paths, venv_dir=worker_venv, args=pytest_args, expected=targets,
+            )
+            expected = targets
 
         try:
             proc = subprocess.run(
-                cmd, capture_output=True, timeout=timeout, cwd=tmp_p, env=env,
+                cmd, input=request, capture_output=True, timeout=timeout, cwd=tmp_p, env=env,
                 preexec_fn=None if os.name == "nt" else _limits(cpu_s),
             )
         except subprocess.TimeoutExpired:
             return {"status": "test_timeout", "swe_grader_protocol": grader_protocol,
                     "passed": 0, "total": 0, "wall_seconds": round(time.monotonic() - started, 3)}
 
-    out = proc.stdout.decode(errors="replace")
-    err = proc.stderr.decode(errors="replace")
-    combined = out + "\n" + err
     if runner == "django_runtests":
-        passed, failed, errors = parse_django_runtests_output(combined, proc.returncode)
-        total = passed + failed + errors
+        verdict = _unittest_artifact_verdict(_decode_worker_artifact(proc, "unittest", nonce), expected)
     else:
-        counts = _parse_pytest_counts(combined)
-        passed = counts["passed"]
-        failed = counts["failed"]
-        errors = counts["error"]
-        total = passed + failed + errors
-
-    if proc.returncode == 0 and total > 0 and passed == total:
-        status = "pass"
-    elif total == 0 or (errors > 0 and passed == 0 and failed == 0):
-        status = "test_error"
-    else:
-        status = "fail"
+        verdict = _pytest_artifact_verdict(
+            _decode_worker_artifact(proc, "pytest", nonce), expected, exact_nodeids=False,
+        )
     return {
-        "status": status,
         "swe_grader_protocol": grader_protocol,
         "wall_seconds": round(time.monotonic() - started, 3),
-        "passed": passed,
-        "total": total,
-        "failed": failed,
-        "errors": errors,
-        "stdout_tail": out[-1500:],
-        "stderr": err[-2000:],
+        **verdict,
     }
 
 
@@ -544,7 +539,7 @@ def grade_swe_workspace(task, work_dir: Path, timeout: int = SWE_DEFAULT_WALL_TI
                         cpu_limit: int | None = None, model_patch: str | None = None) -> dict:
     return grade_swe_dir(
         task.grader_dir, work_dir, timeout=timeout, venv_dir=getattr(task, "venv_dir", ""),
-        cpu_limit=cpu_limit, model_patch=model_patch,
+        cpu_limit=cpu_limit, model_patch=model_patch, trusted_base_dir=getattr(task, "task_dir", None),
     )
 
 
