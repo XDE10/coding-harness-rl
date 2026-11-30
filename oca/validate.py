@@ -77,7 +77,7 @@ def check_repo_task(task_dir: Path, grader_dir: Path, require_partial: bool = Tr
     variants = [("original", task_dir), ("reference", grader_dir / "reference")]
     if require_partial:
         variants.append(("partial", grader_dir / "partial"))
-    res = {v: grade_repo(grader_dir, p, timeout=20) for v, p in variants}
+    res = {v: grade_repo(grader_dir, p, timeout=20, allow_legacy=True) for v, p in variants}
     st = {k: v["status"] for k, v in res.items()}
     total = res["reference"].get("total", 0)
     if total < 6:
@@ -96,7 +96,7 @@ def check_repo_task(task_dir: Path, grader_dir: Path, require_partial: bool = Tr
 
     # If visible tests/ exist, verify reference also passes visible tests
     if (task_dir / "tests").is_dir():
-        vis_ref = grade_repo(task_dir, grader_dir / "reference", timeout=15, tests_subdir="tests")
+        vis_ref = grade_repo(task_dir, grader_dir / "reference", timeout=15, tests_subdir="tests", allow_legacy=True)
         if vis_ref["status"] != "pass":
             problems.append(f"reference failed visible tests/: {vis_ref.get('stdout_tail', '')[-300:]}")
 

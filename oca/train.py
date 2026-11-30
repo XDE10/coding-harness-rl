@@ -1050,10 +1050,13 @@ def run_rft(args, cfg: dict):
 
 
 def run_train(args, cfg: dict):
+    from ._isolated_grading import prepare_grading_config
+
     pool = (frozen_training_pool(args.task_ids_file, args.curriculum) if args.task_ids_file
             else load(split="train", kind=args.kind or None))
     if not pool:
         raise ValueError("Empty training task pool")
+    cfg = prepare_grading_config(cfg, pool)
     rollout_isolation(cfg)
 
     tcfg = dict(cfg["train"])

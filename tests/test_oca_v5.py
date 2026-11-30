@@ -647,7 +647,7 @@ class TestOcaV5(unittest.TestCase):
             }), encoding="utf-8")
             checks = "".join(f"def test_r{i}():\n    assert {i} < 26\n\n" for i in range(27))
             (work / "test_regression.py").write_text(checks + "def test_fix():\n    assert True\n", encoding="utf-8")
-            result = grade_swe_dir(grader, work, timeout=15)
+            result = grade_swe_dir(grader, work, timeout=15, allow_legacy=True)
             self.assertEqual((result["status"], result["passed"], result["total"]), ("fail", 27, 28), result)
 
     def test_required_rollout_isolation_rejects_missing_bubblewrap(self):
@@ -961,7 +961,7 @@ class TestOcaV5(unittest.TestCase):
             patch = _collect_unified_diff(task, work, exclude_paths=set(stripped))
             self.assertNotIn("test_repro_tmp.py", patch)
             self.assertIn("mod.py", patch)
-            verdict = grade_swe_dir(grader, base, timeout=15, model_patch=patch)
+            verdict = grade_swe_dir(grader, base, timeout=15, model_patch=patch, allow_legacy=True)
             self.assertEqual(verdict["status"], "pass", verdict)
 
             # Tier 2: modifying conftest.py -> protected asset violation
@@ -1178,9 +1178,10 @@ class TestOcaV5(unittest.TestCase):
             }), encoding="utf-8")
 
             # eval_arm re-grades persisted model_patch in place WITHOUT invoking vLLM/CaptureProxy
+            cfg = {**CONFIG, "grade": {**CONFIG["grade"], "allow_legacy_grading": True}}
             recs = asyncio.run(eval_arm(
                 "http://127.0.0.1:9", 0, "arm", "eval-arm", [task], [101], out_dir, 4,
-                CONFIG, identity="fp-regrade", harness_name="pi", expected_concurrency=4,
+                cfg, identity="fp-regrade", harness_name="pi", expected_concurrency=4,
             ))
             self.assertEqual(len(recs), 1)
             self.assertFalse(recs[0]["grade_infra_error"])
@@ -1312,7 +1313,7 @@ class TestOcaV5(unittest.TestCase):
             self.assertIn("tests/helper.py", violations2)
 
             # Missing swe_spec.json is classified as grade_infra_error
-            verdict = grade_swe_dir(grader, base, timeout=5)
+            verdict = grade_swe_dir(grader, base, timeout=5, allow_legacy=True)
             self.assertTrue(is_grader_infra_verdict(verdict))
 
     def test_provenance_and_audit_hardening_r7(self):

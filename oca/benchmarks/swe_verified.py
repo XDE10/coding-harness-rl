@@ -28,6 +28,10 @@ import time
 
 from .. import CONFIG, ROOT
 from ..grade import _limits, _parse_pytest_counts, _safe_copy_tree
+from .._isolated_grading import (
+    ISOLATED_GRADER_PROTOCOL, ISOLATED_TESTS, grade_isolated_suite, legacy_grading_enabled, protected_paths_overlap,
+    unavailable,
+)
 from ..provenance import atomic_json
 from ..tasks import frozen_task_ids, load
 
@@ -378,6 +382,7 @@ def grade_swe_dir(
     *,
     cpu_limit: int | None = None,
     model_patch: str | None = None,
+    allow_legacy: bool | None = None,
 ) -> dict:
     """Grade a SWE-bench / SWE-smith workspace against official `test_patch.diff` (or clean tests) + F2P/P2P.
 
@@ -392,14 +397,25 @@ def grade_swe_dir(
         return {"status": "test_error", "detail": "missing swe_spec.json", "grade_infra_error": True,
                 "passed": 0, "total": 0, "wall_seconds": round(time.monotonic() - started, 3)}
     spec = json.loads(spec_file.read_text(encoding="utf-8"))
-    test_patch = (grader_dir / "test_patch.diff").read_text(encoding="utf-8") if (grader_dir / "test_patch.diff").is_file() else ""
+    isolated = grader_dir / ISOLATED_TESTS
+    use_isolated = isolated.exists() or isolated.is_symlink() or not legacy_grading_enabled(allow_legacy)
+    if use_isolated and (not isolated.is_dir() or isolated.is_symlink()):
+        result = grade_isolated_suite(isolated, work_dir, timeout)
+        return {**result, "swe_grader_protocol": result["grading_protocol"]}
+    if use_isolated and (not work_dir.is_dir() or protected_paths_overlap(work_dir, grader_dir)):
+        result = unavailable("Submission directory is missing or contains the protected grader directory")
+        return {**result, "swe_grader_protocol": result["grading_protocol"]}
+    test_patch_path = grader_dir / "test_patch.diff"
+    test_patch = test_patch_path.read_text(encoding="utf-8") if not use_isolated and test_patch_path.is_file() else ""
     gold_patch = (grader_dir / "gold_patch.diff").read_text(encoding="utf-8") if (grader_dir / "gold_patch.diff").is_file() else ""
     f2p = spec.get("fail_to_pass") or []
     p2p = spec.get("pass_to_pass") or []
     runner = spec.get("runner", "pytest")
     use_venv = venv_dir or spec.get("venv_dir") or ""
     reverse_gold = bool(spec.get("reverse_gold_patch", False))
-    grader_protocol = SWE_GRADER_PROTOCOL_SMITH if reverse_gold else SWE_GRADER_PROTOCOL_VERIFIED
+    grader_protocol = ISOLATED_GRADER_PROTOCOL if use_isolated else (
+        SWE_GRADER_PROTOCOL_SMITH if reverse_gold else SWE_GRADER_PROTOCOL_VERIFIED
+    )
     cpu_s = int(cpu_limit if cpu_limit is not None else timeout)
 
     with tempfile.TemporaryDirectory(prefix="oca-swe-grade-") as tmp:
@@ -414,7 +430,7 @@ def grade_swe_dir(
                             "passed": 0, "total": 0, "wall_seconds": round(time.monotonic() - started, 3)}
         # Restore unmodified test files (matching official SWE-bench `git checkout base_commit -- <test_files>`)
         clean_tests = grader_dir / "clean_tests"
-        if clean_tests.is_dir():
+        if not use_isolated and clean_tests.is_dir():
             _safe_copy_tree(clean_tests, tmp_p)
         if test_patch:
             _, created_test_files = extract_patch_touched_files(test_patch)
@@ -428,6 +444,9 @@ def grade_swe_dir(
                 return {"status": "test_error", "detail": f"gold patch failed: {err_g}", "grade_infra_error": True,
                         "swe_grader_protocol": grader_protocol,
                         "passed": 0, "total": 0, "wall_seconds": round(time.monotonic() - started, 3)}
+        if use_isolated:
+            result = grade_isolated_suite(isolated, tmp_p, timeout, venv=use_venv, cpu_limit=cpu_s)
+            return {**result, "swe_grader_protocol": result["grading_protocol"]}
         if test_patch:
             ok_t, err_t = apply_patch_in_dir(tmp_p, test_patch)
             if not ok_t:
@@ -541,10 +560,11 @@ def grade_swe_dir(
 
 
 def grade_swe_workspace(task, work_dir: Path, timeout: int = SWE_DEFAULT_WALL_TIMEOUT, *,
-                        cpu_limit: int | None = None, model_patch: str | None = None) -> dict:
+                        cpu_limit: int | None = None, model_patch: str | None = None,
+                        allow_legacy: bool | None = None) -> dict:
     return grade_swe_dir(
         task.grader_dir, work_dir, timeout=timeout, venv_dir=getattr(task, "venv_dir", ""),
-        cpu_limit=cpu_limit, model_patch=model_patch,
+        cpu_limit=cpu_limit, model_patch=model_patch, allow_legacy=allow_legacy,
     )
 
 
@@ -673,13 +693,14 @@ def build_swe_verified_subset(
                 shutil.rmtree(tdir, ignore_errors=True)
                 shutil.rmtree(gdir, ignore_errors=True)
                 continue
-            res_base = grade_swe_dir(gdir, tdir, timeout=wall_t, cpu_limit=cpu_t, venv_dir=vdir, apply_gold=False)
+            res_base = grade_swe_dir(gdir, tdir, timeout=wall_t, cpu_limit=cpu_t, venv_dir=vdir, allow_legacy=True)
             if res_base["status"] != "fail":
                 shutil.rmtree(tdir, ignore_errors=True)
                 shutil.rmtree(gdir, ignore_errors=True)
                 continue
             gold_text = (gdir / "gold_patch.diff").read_text(encoding="utf-8") if (gdir / "gold_patch.diff").is_file() else ""
-            res_gold = grade_swe_dir(gdir, tdir, timeout=wall_t, cpu_limit=cpu_t, venv_dir=vdir, model_patch=gold_text)
+            res_gold = grade_swe_dir(gdir, tdir, timeout=wall_t, cpu_limit=cpu_t, venv_dir=vdir,
+                                     model_patch=gold_text, allow_legacy=True)
             if res_gold["status"] != "pass":
                 shutil.rmtree(tdir, ignore_errors=True)
                 shutil.rmtree(gdir, ignore_errors=True)

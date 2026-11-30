@@ -2,8 +2,7 @@
 
 No Docker daemon required:
 - For `single_file`: runs an isolated Python worker receiving only inputs; expected outputs stay in parent.
-- For `repo_pytest`: copies the submitted workspace + hidden pytest suite into a fresh temp dir and executes
-  `pytest -q` as unprivileged `nobody` (on Linux/Colab) with CPU/RAM/FSIZE/NPROC rlimits.
+- For `repo_pytest`: runs trusted pytest tests outside the submission's filesystem and interpreter.
 """
 import json
 import os
@@ -14,6 +13,10 @@ import subprocess
 import sys
 import tempfile
 import time
+
+from ._isolated_grading import (
+    ISOLATED_TESTS, grade_isolated_suite, legacy_grading_enabled, protected_paths_overlap, unavailable,
+)
 
 MAX_SOURCE = 64 * 1024
 WORKER = r'''
@@ -115,7 +118,7 @@ def _safe_copy_tree(src: Path, dst: Path):
         (dst / rel).mkdir(parents=True, exist_ok=True)
         for f in files:
             sp = Path(root) / f
-            if sp.is_symlink():
+            if sp.is_symlink() or not sp.is_file():
                 continue
             shutil.copy2(sp, dst / rel / f)
 
@@ -134,10 +137,21 @@ def _parse_pytest_counts(output: str) -> dict[str, int]:
 
 
 def grade_repo(grader_dir: Path, work_dir: Path, timeout: int = 15, tests_subdir: str = "tests_hidden",
-               venv_dir: Path | str | None = None):
-    """Run hidden pytest suite against a multi-file Python repository in an isolated temp directory."""
+               venv_dir: Path | str | None = None, *, allow_legacy: bool | None = None):
+    """Grade a repository with trusted tests and an optional trusted-reproduction path."""
     started = time.monotonic()
     grader_dir, work_dir = Path(grader_dir), Path(work_dir)
+    isolated = grader_dir / ISOLATED_TESTS
+    if isolated.exists() or isolated.is_symlink() or not legacy_grading_enabled(allow_legacy):
+        if not work_dir.is_dir():
+            return unavailable("missing work_dir")
+        if not isolated.is_dir() or isolated.is_symlink():
+            return grade_isolated_suite(isolated, work_dir, timeout, venv=venv_dir)
+        if protected_paths_overlap(work_dir, grader_dir):
+            return unavailable("Submission contains the protected grader directory")
+        with tempfile.TemporaryDirectory(prefix="oca-isolated-repo-") as tmp:
+            _safe_copy_tree(work_dir, Path(tmp))
+            return grade_isolated_suite(isolated, tmp, timeout, venv=venv_dir)
     hidden_src = grader_dir / tests_subdir
     if not hidden_src.is_dir():
         return _result("test_error", started, detail=f"missing {tests_subdir}", passed=0, total=0)
@@ -234,14 +248,17 @@ def is_grader_infra_verdict(verdict: dict | None) -> bool:
 def grade_task(task, work_dir: Path, timeout: int = 15, *, cpu_limit: int | None = None,
                model_patch: str | None = None, grade_cfg: dict | None = None):
     kind = getattr(task, "kind", "single_file")
+    allow_legacy = (grade_cfg or {}).get("allow_legacy_grading")
     if kind == "swe_verified":
         from .benchmarks.swe_verified import grade_swe_workspace, resolve_swe_task_protocol
         _, wall_t, cpu_t = resolve_swe_task_protocol(task, grade_cfg, fallback_timeout=timeout)
         if cpu_limit is not None:
             cpu_t = cpu_limit
-        return grade_swe_workspace(task, work_dir, timeout=wall_t, cpu_limit=cpu_t, model_patch=model_patch)
+        return grade_swe_workspace(task, work_dir, timeout=wall_t, cpu_limit=cpu_t,
+                                   model_patch=model_patch, allow_legacy=allow_legacy)
     if kind == "repo_pytest":
-        return grade_repo(task.grader_dir, work_dir, timeout=timeout, venv_dir=getattr(task, "venv_dir", None))
+        return grade_repo(task.grader_dir, work_dir, timeout=timeout, venv_dir=getattr(task, "venv_dir", None),
+                          allow_legacy=allow_legacy)
     return grade_file(task.grader_dir, Path(work_dir) / "solution.py", timeout=timeout)
 
 
@@ -254,7 +271,7 @@ def controls(tasks, timeout=15):
             for variant, path in (("original", t.task_dir),
                                   ("reference", t.grader_dir / "reference"),
                                   ("partial", t.grader_dir / "partial")):
-                row[variant] = grade_repo(t.grader_dir, path, timeout)["status"]
+                row[variant] = grade_repo(t.grader_dir, path, timeout, allow_legacy=True)["status"]
         else:
             for variant, path in (("original", t.task_dir / "solution.py"),
                                   ("reference", t.grader_dir / "reference.py"),

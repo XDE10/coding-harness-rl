@@ -28,17 +28,19 @@ bash scripts/verify.sh
 
 For GPU runs, use Linux with working bubblewrap, Node.js 20.6 or later, and an 80–96 GB GPU as used in the V5 experiments. Running as root requires an unprivileged `agent` account. Setup downloads the base weights and recommended adapter.
 
+The published V5 suites require explicit trusted-reproduction mode while the test suites migrate to isolated grading. Use the following commands only with submissions you trust.
+
 ```bash
 bash scripts/setup_gpu.sh
-HARNESS=pi bash scripts/run_eval.sh
+OCA_ALLOW_LEGACY_GRADING=1 HARNESS=pi bash scripts/run_eval.sh
 ```
 
 Train V5 on Pi, or reproduce the recorded seed2 settings in a separate run. Run one command at a time on a single GPU.
 
 ```bash
-HARNESS=pi bash scripts/run_train.sh
+OCA_ALLOW_LEGACY_GRADING=1 HARNESS=pi bash scripts/run_train.sh
 
-HARNESS=pi STEPS=50 LOSS_MODE=tis_clip LORA_SEED=2027 ROLLOUT_SEED=102 \
+OCA_ALLOW_LEGACY_GRADING=1 HARNESS=pi STEPS=50 LOSS_MODE=tis_clip LORA_SEED=2027 ROLLOUT_SEED=102 \
   OUT_DIR=./runs/v5_pi_seed2 bash scripts/run_train.sh
 ```
 
@@ -83,17 +85,19 @@ bash scripts/verify.sh
 
 GPU 实验需要 Linux、可用的 bubblewrap、Node.js 20.6 或更高版本。V5 使用 80–96 GB 显存的 GPU。以 root 运行时需要独立的非特权 `agent` 用户。部署脚本会下载基座与推荐 adapter。
 
+V5 测试套件在迁移期间需要显式开启可信复现模式。仅在信任提交代码时使用以下命令。
+
 ```bash
 bash scripts/setup_gpu.sh
-HARNESS=pi bash scripts/run_eval.sh
+OCA_ALLOW_LEGACY_GRADING=1 HARNESS=pi bash scripts/run_eval.sh
 ```
 
 以下命令分别运行 Pi 默认训练和已记录的 seed2 配方。单卡环境下逐条运行。
 
 ```bash
-HARNESS=pi bash scripts/run_train.sh
+OCA_ALLOW_LEGACY_GRADING=1 HARNESS=pi bash scripts/run_train.sh
 
-HARNESS=pi STEPS=50 LOSS_MODE=tis_clip LORA_SEED=2027 ROLLOUT_SEED=102 \
+OCA_ALLOW_LEGACY_GRADING=1 HARNESS=pi STEPS=50 LOSS_MODE=tis_clip LORA_SEED=2027 ROLLOUT_SEED=102 \
   OUT_DIR=./runs/v5_pi_seed2 bash scripts/run_train.sh
 ```
 
