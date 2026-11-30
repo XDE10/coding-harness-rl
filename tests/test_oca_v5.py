@@ -1642,6 +1642,9 @@ class TestOcaV5(unittest.TestCase):
                 self.assertFalse((lora_out / "eval_report.json").exists())
                 comparison = partial["comparisons"]["soup"]
                 self.assertEqual(comparison["missing_or_errored_trials"], 1)
+                self.assertNotIn("pass_at_1_ci95", partial["base_summary"])
+                self.assertNotIn("pass_at_1_ci95", comparison["base"])
+                self.assertNotIn("pass_at_1_ci95", comparison["lora"])
                 for field in ("delta_pass_at_1_ci95_pp", "task_level_permutation_p",
                               "holm_bonferroni_p_adj"):
                     self.assertIn(field, picked["comparisons"]["soup"])
