@@ -12,7 +12,7 @@ import tempfile
 import time
 
 
-ISOLATED_GRADER_PROTOCOL = "isolated-json-pytest-v1"
+ISOLATED_GRADER_PROTOCOL = "isolated-json-pytest-v2"
 ISOLATED_TESTS = "tests_isolated"
 LEGACY_GRADING_ENV = "OCA_ALLOW_LEGACY_GRADING"
 _MAX_MESSAGE = 1 << 20
@@ -200,8 +200,17 @@ def _run_controller(tests, work_dir, venv, timeout, cpu_limit):
 
     class Reports:
         def __init__(self):
-            self.outcomes = {}
+            self.collected = []
+            self.selected = []
+            self.phases = {}
+            self.invalid = False
             self.calls = 0
+
+        def pytest_itemcollected(self, item):
+            self.collected.append(item.nodeid)
+
+        def pytest_collection_finish(self, session):
+            self.selected = [item.nodeid for item in session.items]
 
         @pytest.fixture
         def submission(self):
@@ -212,10 +221,30 @@ def _run_controller(tests, work_dir, venv, timeout, cpu_limit):
             return candidate.call(module, function, *args, **kwargs)
 
         def pytest_runtest_logreport(self, report):
-            if report.when == "call":
-                self.outcomes[report.nodeid] = report.outcome
-            elif report.failed:
-                self.outcomes[report.nodeid] = "error"
+            phases = self.phases.setdefault(report.nodeid, {})
+            if (report.when not in ("setup", "call", "teardown") or report.when in phases
+                    or report.outcome not in ("passed", "failed", "skipped")):
+                self.invalid = True
+                return
+            phases[report.when] = report.outcome
+
+        def verdicts(self):
+            expected = set(self.collected)
+            if (self.invalid or len(expected) != len(self.collected) or len(expected) != len(self.selected)
+                    or expected != set(self.selected) or expected != self.phases.keys()):
+                return None
+            outcomes = []
+            for phases in self.phases.values():
+                setup, call, teardown = (phases.get(phase) for phase in ("setup", "call", "teardown"))
+                if setup is None or teardown is None or (call is not None) != (setup == "passed"):
+                    return None
+                if "failed" in (setup, teardown):
+                    outcomes.append("error")
+                elif "skipped" in (setup, call, teardown):
+                    outcomes.append("skipped")
+                else:
+                    outcomes.append(call)
+            return outcomes
 
     reports = Reports()
     config = Path("pytest.ini")
@@ -224,13 +253,15 @@ def _run_controller(tests, work_dir, venv, timeout, cpu_limit):
                         "-p", "no:cacheprovider", tests], plugins=[reports])
     if code not in (pytest.ExitCode.OK, pytest.ExitCode.TESTS_FAILED) or reports.calls == 0:
         return unavailable("Trusted suite could not run isolated submission calls")
-    outcomes = list(reports.outcomes.values())
-    passed, failed, errors = (outcomes.count(name) for name in ("passed", "failed", "error"))
-    total = passed + failed + errors
+    outcomes = reports.verdicts()
+    if outcomes is None:
+        return unavailable("Trusted suite returned incomplete or inconsistent test results")
+    passed, failed, errors, skipped = (outcomes.count(name) for name in ("passed", "failed", "error", "skipped"))
+    total = len(outcomes)
     if total == 0 or not passed and not failed:
         return unavailable("Trusted suite did not complete any scoring tests")
     status = "pass" if code == pytest.ExitCode.OK and passed == total else "fail"
-    return {"status": status, "passed": passed, "total": total, "failed": failed, "errors": errors}
+    return {"status": status, "passed": passed, "total": total, "failed": failed, "errors": errors, "skipped": skipped}
 
 
 if __name__ == "__main__":
