@@ -8,13 +8,17 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 MAX_SOURCE = 64 * 1024
+MAX_GRADER_OUTPUT_BYTES = 16 << 20
+_PIPE_CHUNK_BYTES = 64 << 10
 WORKER = r'''
 import contextlib, json, runpy, sys
 def decode(v):
@@ -54,6 +58,286 @@ if libc.prctl(38, 1, 0, 0, 0) != 0:  # PR_SET_NO_NEW_PRIVS
 os.write(2, bytes.fromhex("006f63612d6772616465722d73616e64626f782d7265616479000a"))
 os.execv(sys.argv[2], sys.argv[2:])
 '''
+
+class _OutputLimitExceeded(RuntimeError):
+    pass
+
+
+def _open_windows_kill_job():
+    """Create a Windows Job Object that terminates every assigned process when closed."""
+    import ctypes
+
+    class _IoCounters(ctypes.Structure):
+        _fields_ = [
+            ("read_operations", ctypes.c_ulonglong),
+            ("write_operations", ctypes.c_ulonglong),
+            ("other_operations", ctypes.c_ulonglong),
+            ("read_bytes", ctypes.c_ulonglong),
+            ("write_bytes", ctypes.c_ulonglong),
+            ("other_bytes", ctypes.c_ulonglong),
+        ]
+
+    class _BasicLimits(ctypes.Structure):
+        _fields_ = [
+            ("per_process_time", ctypes.c_longlong),
+            ("per_job_time", ctypes.c_longlong),
+            ("limit_flags", ctypes.c_ulong),
+            ("minimum_working_set", ctypes.c_size_t),
+            ("maximum_working_set", ctypes.c_size_t),
+            ("active_process_limit", ctypes.c_ulong),
+            ("affinity", ctypes.c_size_t),
+            ("priority_class", ctypes.c_ulong),
+            ("scheduling_class", ctypes.c_ulong),
+        ]
+
+    class _ExtendedLimits(ctypes.Structure):
+        _fields_ = [
+            ("basic", _BasicLimits),
+            ("io", _IoCounters),
+            ("process_memory_limit", ctypes.c_size_t),
+            ("job_memory_limit", ctypes.c_size_t),
+            ("peak_process_memory", ctypes.c_size_t),
+            ("peak_job_memory", ctypes.c_size_t),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+    kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+    kernel32.SetInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong]
+    kernel32.SetInformationJobObject.restype = ctypes.c_int
+    kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    kernel32.AssignProcessToJobObject.restype = ctypes.c_int
+    kernel32.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+    kernel32.TerminateJobObject.restype = ctypes.c_int
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+
+    job = kernel32.CreateJobObjectW(None, None)
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error())
+    limits = _ExtendedLimits()
+    limits.basic.limit_flags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if not kernel32.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+        error = ctypes.WinError(ctypes.get_last_error())
+        kernel32.CloseHandle(job)
+        raise error
+    return kernel32, job
+
+
+def _assign_and_resume_windows_job(proc, job) -> None:
+    """Assign a suspended process before it can create descendants, then resume it."""
+    import ctypes
+
+    kernel32, handle = job
+    process_handle = ctypes.c_void_p(int(proc._handle))
+    if not kernel32.AssignProcessToJobObject(handle, process_handle):
+        raise ctypes.WinError(ctypes.get_last_error())
+    ntdll = ctypes.WinDLL("ntdll")
+    ntdll.NtResumeProcess.argtypes = [ctypes.c_void_p]
+    ntdll.NtResumeProcess.restype = ctypes.c_long
+    status = ntdll.NtResumeProcess(process_handle)
+    if status < 0:
+        raise OSError(f"NtResumeProcess failed with status 0x{status & 0xffffffff:08x}")
+
+
+def _close_windows_job(job, *, terminate: bool) -> None:
+    kernel32, handle = job
+    if terminate:
+        kernel32.TerminateJobObject(handle, 1)
+    kernel32.CloseHandle(handle)
+
+
+def _posix_process_group_has_live_members(pgid: int) -> bool:
+    """Check for live group members while ignoring already-dead Linux zombies."""
+    proc_root = Path("/proc")
+    if sys.platform.startswith("linux") and proc_root.is_dir():
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                stat = (entry / "stat").read_text(encoding="ascii", errors="replace")
+                fields = stat[stat.rfind(")") + 2:].split()
+                if int(fields[2]) == pgid and fields[0] != "Z":
+                    return True
+            except (FileNotFoundError, PermissionError, ValueError, IndexError):
+                continue
+        return False
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def _stop_process_tree(proc, windows_job) -> None:
+    """Destroy and reap the complete supervisor boundary, including surviving descendants."""
+    cleanup_error = None
+    if os.name == "nt":
+        if windows_job is not None:
+            kernel32, handle = windows_job
+            if not kernel32.TerminateJobObject(handle, 1) and proc.poll() is None:
+                cleanup_error = OSError("failed to terminate grader Job Object")
+                proc.kill()
+        elif proc.poll() is None:
+            proc.kill()
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError as exc:
+            cleanup_error = exc
+            if proc.poll() is None:
+                proc.kill()
+
+    try:
+        proc.wait()
+    except BaseException as exc:
+        cleanup_error = cleanup_error or exc
+    finally:
+        if windows_job is not None:
+            _close_windows_job(windows_job, terminate=False)
+
+    if os.name != "nt" and cleanup_error is None:
+        for _ in range(20):
+            if not _posix_process_group_has_live_members(proc.pid):
+                break
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                break
+            time.sleep(0.01)
+        else:
+            cleanup_error = RuntimeError("grader process group survived cleanup")
+    if cleanup_error is not None:
+        raise cleanup_error
+
+
+def _run_supervised(cmd, *, input=None, timeout, cwd, env, preexec_fn=None):
+    """Run a grader with bounded pipes and unconditional process-tree cleanup."""
+    stdout = bytearray()
+    stderr = bytearray()
+    output_limit_hit = threading.Event()
+    reader_errors = []
+
+    def drain(pipe, sink):
+        try:
+            while True:
+                chunk = pipe.read(_PIPE_CHUNK_BYTES)
+                if not chunk:
+                    break
+                remaining = MAX_GRADER_OUTPUT_BYTES - len(sink)
+                if len(chunk) > remaining:
+                    if remaining > 0:
+                        sink.extend(chunk[:remaining])
+                    output_limit_hit.set()
+                    break
+                sink.extend(chunk)
+        except (OSError, ValueError) as exc:
+            reader_errors.append(exc)
+            output_limit_hit.set()
+
+    windows_job = _open_windows_kill_job() if os.name == "nt" else None
+    creationflags = 0
+    if os.name == "nt":
+        creationflags = subprocess.CREATE_NEW_PROCESS_GROUP | 0x00000004  # CREATE_SUSPENDED
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE if input is not None else None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=cwd,
+            env=env,
+            preexec_fn=preexec_fn,
+            start_new_session=os.name != "nt",
+            creationflags=creationflags,
+        )
+    except BaseException:
+        if windows_job is not None:
+            _close_windows_job(windows_job, terminate=False)
+        raise
+
+    try:
+        if windows_job is not None:
+            _assign_and_resume_windows_job(proc, windows_job)
+    except BaseException:
+        _stop_process_tree(proc, windows_job)
+        raise
+
+    readers = []
+    started_readers = []
+    writer = None
+    writer_started = False
+    timed_out = False
+    try:
+        readers = [
+            threading.Thread(target=drain, args=(proc.stdout, stdout), daemon=True),
+            threading.Thread(target=drain, args=(proc.stderr, stderr), daemon=True),
+        ]
+        for thread in readers:
+            thread.start()
+            started_readers.append(thread)
+
+        def write_input():
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.write(input)
+                    proc.stdin.close()
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+
+        if input is not None:
+            writer = threading.Thread(target=write_input, daemon=True)
+            writer.start()
+            writer_started = True
+
+        deadline = time.monotonic() + timeout
+        while proc.poll() is None and not output_limit_hit.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            output_limit_hit.wait(min(remaining, 0.05))
+    finally:
+        try:
+            _stop_process_tree(proc, windows_job)
+        finally:
+            for thread in started_readers:
+                thread.join(timeout=1)
+            if writer_started:
+                writer.join(timeout=1)
+            for pipe in (proc.stdout, proc.stderr, proc.stdin):
+                if pipe is not None:
+                    pipe.close()
+            if (any(thread.is_alive() for thread in started_readers)
+                    or (writer_started and writer.is_alive())):
+                raise RuntimeError("grader pipe threads survived process cleanup")
+
+    if reader_errors:
+        raise RuntimeError("failed to drain grader output") from reader_errors[0]
+    if timed_out:
+        raise subprocess.TimeoutExpired(cmd, timeout, output=bytes(stdout), stderr=bytes(stderr))
+    if output_limit_hit.is_set():
+        raise _OutputLimitExceeded(f"grader output exceeded {MAX_GRADER_OUTPUT_BYTES} bytes per stream")
+    return subprocess.CompletedProcess(cmd, proc.returncode, bytes(stdout), bytes(stderr))
+
+
+def _limits(cpu_seconds: int):
+    def apply():
+        import resource
+        resource.setrlimit(resource.RLIMIT_CPU, (cpu_seconds, cpu_seconds))
+        resource.setrlimit(resource.RLIMIT_AS, (2 << 30, 2 << 30))
+        resource.setrlimit(resource.RLIMIT_FSIZE, (16 << 20, 16 << 20))
+        try:
+            resource.setrlimit(resource.RLIMIT_NPROC, (64, 64))
+        except (ValueError, OSError):
+            pass
+        if os.geteuid() == 0:
+            os.setgroups([])
+            os.setgid(65534)
+            os.setuid(65534)
+    return apply
 
 
 class GraderSandboxUnavailable(RuntimeError):
@@ -196,15 +480,16 @@ def _run_in_grader_sandbox(
         child_env.pop("VIRTUAL_ENV", None)
 
     try:
-        proc = subprocess.run(
+        proc = _run_supervised(
             args,
             input=input_data,
-            capture_output=True,
             timeout=timeout,
             cwd="/",
             env=child_env,
         )
     except subprocess.TimeoutExpired:
+        raise
+    except _OutputLimitExceeded:
         raise
     except OSError as exc:
         raise GraderSandboxUnavailable(str(exc)) from exc
@@ -237,6 +522,9 @@ def grade_source(grader_dir: Path, source: str, timeout=10):
             )
         except subprocess.TimeoutExpired:
             return _result("test_timeout", started, passed=0, total=len(cases))
+        except _OutputLimitExceeded:
+            return _result("test_error", started, detail="grader output limit exceeded",
+                           passed=0, total=len(cases))
         except GraderSandboxUnavailable as exc:
             return _result("test_error", started, detail=f"grader sandbox unavailable: {exc}",
                            grade_infra_error=True, passed=0, total=len(cases))
@@ -341,6 +629,8 @@ def grade_repo(grader_dir: Path, work_dir: Path, timeout: int = 15, tests_subdir
             )
         except subprocess.TimeoutExpired:
             return _result("test_timeout", started, passed=0, total=0)
+        except _OutputLimitExceeded:
+            return _result("test_error", started, detail="grader output limit exceeded", passed=0, total=0)
         except GraderSandboxUnavailable as exc:
             return _result("test_error", started, detail=f"grader sandbox unavailable: {exc}",
                            grade_infra_error=True, passed=0, total=0)

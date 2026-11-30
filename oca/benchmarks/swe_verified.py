@@ -30,6 +30,7 @@ import unicodedata
 from .. import CONFIG, ROOT
 from ..grade import (
     GraderSandboxUnavailable,
+    _OutputLimitExceeded,
     _SANDBOX_WORK,
     _parse_pytest_counts,
     _run_in_grader_sandbox,
@@ -592,6 +593,10 @@ def grade_swe_dir(
             )
         except subprocess.TimeoutExpired:
             return {"status": "test_timeout", "swe_grader_protocol": grader_protocol,
+                    "passed": 0, "total": 0, "wall_seconds": round(time.monotonic() - started, 3)}
+        except _OutputLimitExceeded:
+            return {"status": "test_error", "detail": "grader output limit exceeded",
+                    "swe_grader_protocol": grader_protocol,
                     "passed": 0, "total": 0, "wall_seconds": round(time.monotonic() - started, 3)}
         except GraderSandboxUnavailable as exc:
             return {"status": "test_error", "detail": f"grader sandbox unavailable: {exc}",

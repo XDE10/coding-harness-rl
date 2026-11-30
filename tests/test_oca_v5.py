@@ -1017,7 +1017,7 @@ class TestOcaV5(unittest.TestCase):
             with patch.object(grade_mod.sys, "platform", "linux"), \
                  patch.object(grade_mod.shutil, "which", return_value="/usr/bin/bwrap"), \
                  patch.object(grade_mod, "_grader_runtime_roots", return_value=[Path("/usr")]), \
-                 patch.object(grade_mod.subprocess, "run", return_value=completed) as run:
+                 patch.object(grade_mod, "_run_supervised", return_value=completed) as run:
                 proc = grade_mod._run_in_grader_sandbox(
                     python, ["-m", "pytest"], workspace=workspace,
                     env={"PYTHONPATH": "/workspace"}, timeout=7, cpu_seconds=5,
