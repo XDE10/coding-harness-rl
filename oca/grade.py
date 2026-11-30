@@ -294,8 +294,8 @@ def _parse_pytest_counts(output: str) -> dict[str, int]:
 
 
 def grade_repo(grader_dir: Path, work_dir: Path, timeout: int = 15, tests_subdir: str = "tests_hidden",
-               venv_dir: Path | str | None = None):
-    """Run hidden pytest suite against a multi-file Python repository in an isolated temp directory."""
+               venv_dir: Path | str | None = None, model_patch: str | None = None):
+    """Run hidden pytest against a workspace, optionally reconstructed from an exact persisted patch."""
     started = time.monotonic()
     grader_dir, work_dir = Path(grader_dir), Path(work_dir)
     hidden_src = grader_dir / tests_subdir
@@ -307,6 +307,11 @@ def grade_repo(grader_dir: Path, work_dir: Path, timeout: int = 15, tests_subdir
     with tempfile.TemporaryDirectory(prefix="oca-repo-grade-") as tmp:
         tmp_p = Path(tmp)
         _safe_copy_tree(work_dir, tmp_p)
+        if model_patch is not None and model_patch.strip():
+            from .benchmarks.swe_verified import apply_patch_in_dir
+            ok_patch, err_patch = apply_patch_in_dir(tmp_p, model_patch)
+            if not ok_patch:
+                return _result("fail", started, detail=f"model_patch failed: {err_patch}", passed=0, total=0)
         hidden_dst = tmp_p / "_oca_hidden_tests"
         shutil.copytree(hidden_src, hidden_dst)
         py_paths = [_SANDBOX_WORK]
@@ -392,7 +397,10 @@ def grade_task(task, work_dir: Path, timeout: int = 15, *, cpu_limit: int | None
             cpu_t = cpu_limit
         return grade_swe_workspace(task, work_dir, timeout=wall_t, cpu_limit=cpu_t, model_patch=model_patch)
     if kind == "repo_pytest":
-        return grade_repo(task.grader_dir, work_dir, timeout=timeout, venv_dir=getattr(task, "venv_dir", None))
+        return grade_repo(
+            task.grader_dir, work_dir, timeout=timeout, venv_dir=getattr(task, "venv_dir", None),
+            model_patch=model_patch,
+        )
     return grade_file(task.grader_dir, Path(work_dir) / "solution.py", timeout=timeout)
 
 

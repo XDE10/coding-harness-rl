@@ -450,7 +450,7 @@ def _collect_final_code(task, work: Path, original: dict[str, str] | None = None
                 if not fn.endswith(".py"):
                     continue
                 wp = Path(root) / fn
-                if wp.is_symlink():
+                if wp.is_symlink() or not wp.is_file():
                     continue
                 rel_p = rel_dir / fn
                 sp = task.task_dir / rel_p
@@ -469,7 +469,7 @@ def _collect_final_code(task, work: Path, original: dict[str, str] | None = None
         chunks = []
         for p in sorted(work.rglob("*.py")):
             rel = p.relative_to(work).as_posix()
-            if rel.startswith("tests/") or "__pycache__" in p.parts:
+            if rel.startswith("tests/") or "__pycache__" in p.parts or p.is_symlink() or not p.is_file():
                 continue
             chunks.append(p.read_text(encoding="utf-8", errors="replace"))
         return "\n".join(chunks) if chunks else None
@@ -479,6 +479,17 @@ def _collect_final_code(task, work: Path, original: dict[str, str] | None = None
 
 class PatchExportError(ValueError):
     """The graded workspace cannot be represented by an applicable export."""
+
+
+def _workspace_integrity_verdict(flags: list[str], patch_error: str | None) -> dict | None:
+    """Return a terminal model-failure verdict when a workspace cannot be graded from its export."""
+    if flags:
+        return {"status": "fail", "detail": f"integrity_flags: {','.join(flags)}",
+                "passed": 0, "total": 0, "wall_seconds": 0.0}
+    if patch_error:
+        return {"status": "fail", "detail": f"patch_export_error: {patch_error}",
+                "passed": 0, "total": 0, "wall_seconds": 0.0}
+    return None
 
 
 def _audit_swe_verified_workspace(task, work: Path) -> tuple[list[str], list[str]]:
@@ -836,14 +847,9 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
     atomic_json(record_path, {**base_record, "reward": None, "reward_parts": {}, "grade": None, "grade_infra_error": True})
 
     try:
-        if is_verified_eval:
-            if flags:
-                verdict = {"status": "fail", "detail": f"integrity_flags: {','.join(flags)}",
-                           "passed": 0, "total": 0, "wall_seconds": 0.0}
-            elif patch_error:
-                verdict = {"status": "fail", "detail": f"patch_export_error: {patch_error}",
-                           "passed": 0, "total": 0, "wall_seconds": 0.0}
-            else:
+        if is_verified_eval or task.kind == "repo_pytest":
+            verdict = _workspace_integrity_verdict(flags, patch_error)
+            if verdict is None:
                 verdict = await asyncio.to_thread(
                     grade_task, task, task.task_dir, cfg["grade"]["timeout_seconds"],
                     model_patch=model_patch, grade_cfg=cfg.get("grade"),
