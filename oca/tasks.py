@@ -23,7 +23,11 @@ class Task:
 
 
 def _v3():
-    manifest = json.loads((ROOT / "protocol" / "first-batch-v3.json").read_text(encoding="utf-8"))
+    manifest_path = ROOT / "protocol" / "first-batch-v3.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError("Benchmark fixtures require a repository checkout. "
+                                "Run from its root or point OCA_PROJECT_ROOT to it.")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     for row in manifest["tasks"]:
         yield Task(row["id"], row["split"], ROOT / "tasks" / row["id"], ROOT / "grader" / row["id"],
                    source="v3", kind="single_file", domain=row.get("repo", "v3"))

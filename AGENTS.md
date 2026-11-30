@@ -17,7 +17,7 @@ All scripts work out of the box and respect environment variables defined in `oc
 | --- | --- | --- |
 | **Install (CPU / Dev)** | `pip install -e .` | Python >= 3.11 (Linux / macOS / Windows) |
 | **Verify (CI Gate)** | `bash scripts/verify.sh` | CPU only. Install CPU PyTorch to run gradient checks. |
-| **Provision GPU Node** | `bash scripts/setup_gpu.sh` | Linux with working bubblewrap + 80–96 GB GPU + Node.js >= 20. Root also requires an unprivileged `agent` user. |
+| **Provision GPU Node** | `bash scripts/setup_gpu.sh` | Linux with working bubblewrap + 80–96 GB GPU + Node.js >= 20.6 and npm. Root also requires an unprivileged `agent` user. |
 | **Paired Evaluation** | `bash scripts/run_eval.sh` | Linux GPU (auto-downloads `soup_v5_pi_qr_svd` if missing; supports `HARNESS=pi\|opencode\|mini_swe`, `SPLIT=heldout\|swe_verified`) |
 | **50-Step RL Training** | `bash scripts/run_train.sh` | Linux GPU (supports `HARNESS=pi\|opencode`, `STEPS=50`, `LORA_SEED=2026`, `ROLLOUT_SEED=42`, `LOSS_MODE=tis_clip\|gspo\|cispo`) |
 | **CPU LoRA Merge** | `python -u -m oca.merge --method qr_svd --adapter a=<path>:0.5 --adapter b=<path>:0.5 --out-dir <out>` | CPU only (~1s) |
@@ -27,6 +27,7 @@ All scripts work out of the box and respect environment variables defined in `oc
 Never hardcode `/content/...` or user-specific paths in code or configs. Use `oca.paths`:
 
 - `OCA_HOME` (default `~/.cache/oca`): root cache for models, CLI tools, SWE venvs/mirrors, and HF adapters.
+- `OCA_PROJECT_ROOT`: checkout containing benchmark assets when running an installed wheel from another directory.
 - `OCA_MODEL_PATH`: local base model directory override (falls back to `$OCA_HOME/models/qwen35-9b`, then HuggingFace ID `Qwen/Qwen3.5-9B` with auto-download).
 - `OCA_TOOLS_DIR` (default `$OCA_HOME/tools`): install prefix for `opencode` and `pi` CLIs.
 - `OCA_SWE_VENVS` / `OCA_SWE_MIRRORS`: shared venv and bare git mirror caches for SWE-bench / SWE-smith.

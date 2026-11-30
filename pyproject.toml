@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77", "packaging>=24.2"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,7 +7,8 @@ name = "coding-harness-rl"
 version = "0.5.0"
 description = "Single-GPU colocated Agentic RL (Dr.GRPO + Dual-Ratio TIS-Clip, Prefix-Merged Packing, 248-Module LoRA) for unmodified CLI coding harnesses (OpenCode, Pi, mini-swe-agent)"
 readme = "README.md"
-license = {file = "LICENSE"}
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.11"
 dependencies = [
     "aiohttp>=3.9",
@@ -34,5 +35,10 @@ Homepage = "https://github.com/XDE10/coding-harness-rl"
 Repository = "https://github.com/XDE10/coding-harness-rl"
 "Pretrained Weights" = "https://huggingface.co/XDE10/Qwen3.5-9B-Harness-Adapters-v5"
 
-[tool.setuptools.packages.find]
-include = ["oca*"]
+[tool.setuptools]
+packages = ["oca", "oca.benchmarks", "oca.harnesses", "oca.verl_bridge", "oca._protocol"]
+package-dir = {"oca._protocol" = "protocol"}
+
+[tool.setuptools.package-data]
+"oca._protocol" = ["*.json"]
+"oca.verl_bridge" = ["*.yaml"]

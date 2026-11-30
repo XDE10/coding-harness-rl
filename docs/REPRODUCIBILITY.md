@@ -13,6 +13,21 @@ Use [the GPU setup script](../scripts/setup_gpu.sh) on Linux with the GPU memory
 
 Each training run records the effective protocol, the two seeds, the ordered tasks and their content hashes, code hash, CLI and library versions, and GPU/driver information in `run_manifest.json`. The CLI checks the complete frozen list before starting the engine. A missing SWE-smith task or grader causes the frozen build to fail. Train from a complete checkpoint in the same output directory with the same configuration. A checkpoint is resumable when `COMPLETE.json` and its matching train state exist. The trainer retains all per-step adapters and the optimizer/RNG state for the latest completed step. For a historical adapter, use `--init-lora` with a fresh output directory.
 
+## Local paths and adapter merging
+
+Run the shell scripts from the checkout. `OCA_HOME` defaults to `~/.cache/oca`. Set it explicitly to reuse a cache in another location, such as `OCA_HOME=/content` for an older Colab cache. Set `OCA_MODEL_PATH` for a local model snapshot and `OCA_RUNS_DIR` to change the output root. When using a built wheel from outside the checkout, point `OCA_PROJECT_ROOT` to the checkout for benchmark input files.
+
+After completing the default Pi run and seed2, merge them in an environment with `torch` and `safetensors` installed. The arguments take a name, local adapter path and weight.
+
+```bash
+python -m oca.merge --method qr_svd \
+  --adapter pi_s1=./runs/v5_pi_tis_clip_s2026_r42/checkpoints/step_050:0.5 \
+  --adapter pi_s2=./runs/v5_pi_seed2/checkpoints/step_050:0.5 \
+  --out-dir ./runs/soup_v5_pi_qr_svd
+```
+
+For the cross-harness Super Adapter, supply one Pi checkpoint and one OpenCode checkpoint with `--method concat_2r`. For paired evaluation of any local adapter, set `LORA_SPEC="label=/path/to/adapter"` and a fresh `OUT_DIR` before running `scripts/run_eval.sh`.
+
 ## What the historical V5 results measure
 
 - The **11,220** rows count arm × task × generation-seed trials. Pi, OpenCode and mini-swe-agent share the 65 heldout tasks. The two lightweight SWE suites share the 60 Verified-subset tasks. Recorded zero infrastructure errors uses the reports' error counter.

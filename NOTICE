@@ -10,6 +10,10 @@ The file and original attribution are available in repository history at
 https://github.com/XDE10/coding-harness-rl/tree/839ae12c539fca93f301066826d4c7416ba1098e
 See the current LICENSE file for the license text.
 
+The fixtures in data/ood_oss contain source and tests from Click, More Itertools,
+and Packaging. Their original license texts and source mapping are in
+data/ood_oss/LICENSES/README.md. The fixtures retain their upstream licenses.
+
 OpenEnv and Harbor are separately installed dependencies. This snapshot
 does not redistribute their implementations, the referenced model card,
 or any model weights. This notice does not assign a project-wide license.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-click GPU environment bootstrap on any Linux single-GPU node (RTX PRO 6000 96G / A100 80G / H100 80G / Colab).
+# Bootstrap a Linux single-GPU node with working bubblewrap.
 # All paths are configurable via env vars (zero hardcoded /content/ assumptions):
 #   OCA_HOME        (default: ~/.cache/oca)
 #   OCA_MODEL_ID    (default: Qwen/Qwen3.5-9B)
@@ -9,6 +9,16 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
+
+if [ "$(uname -s)" != "Linux" ]; then
+  echo "[setup_gpu] Linux is required for GPU rollout isolation." >&2
+  exit 1
+fi
+if ! command -v node >/dev/null || ! command -v npm >/dev/null ||
+   ! node -e 'const [major, minor] = process.versions.node.split(".").map(Number); process.exit(major > 20 || (major === 20 && minor >= 6) ? 0 : 1)'; then
+  echo "[setup_gpu] Node.js >= 20.6 and npm are required for Pi and OpenCode." >&2
+  exit 1
+fi
 
 export OCA_HOME="${OCA_HOME:-$HOME/.cache/oca}"
 export OCA_TOOLS_DIR="${OCA_TOOLS_DIR:-$OCA_HOME/tools}"
@@ -21,7 +31,6 @@ export OCA_MODEL_REVISION="${OCA_MODEL_REVISION:-$(python3 -c 'import json; prin
 DOWNLOAD_ADAPTER="${DOWNLOAD_ADAPTER:-1}"
 
 mkdir -p "$OCA_HOME/models" "$OCA_TOOLS_DIR" "$OCA_HOME/adapters"
-command -v npm >/dev/null
 python3 - <<'PY'
 import os
 import pwd

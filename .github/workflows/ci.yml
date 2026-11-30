@@ -22,3 +22,15 @@ jobs:
         env:
           OCA_REQUIRE_TORCH: "1"
         run: bash scripts/verify.sh
+      - name: Build and smoke-test the installed wheel outside the checkout
+        shell: bash
+        run: |
+          timeout 120 python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/wheels" .
+          python -m pip install --no-index --no-deps --target "$RUNNER_TEMP/wheel-install" "$RUNNER_TEMP"/wheels/*.whl
+          cmp protocol/oca-v5.json "$RUNNER_TEMP/wheel-install/oca/_protocol/oca-v5.json"
+          cd "$RUNNER_TEMP"
+          export PYTHONPATH="$RUNNER_TEMP/wheel-install"
+          python -c 'import os; import oca; from pathlib import Path; assert Path(oca.__file__).is_relative_to(os.environ["PYTHONPATH"]); assert oca.CONFIG["id"] == "oca-v5"'
+          python -m oca.eval --help
+          python -m oca.train --help
+          python -m oca.merge --help

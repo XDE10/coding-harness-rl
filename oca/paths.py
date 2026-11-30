@@ -1,7 +1,8 @@
 """Portable path & binary resolution (zero hardcoded `/content/...` assumptions).
 
 All default directories can be customized via environment variables:
-  - `OCA_HOME`: root cache directory (default: `~/.cache/oca`; auto-uses `/content` if `/content/models/qwen35-9b` exists)
+  - `OCA_PROJECT_ROOT`: repository checkout containing the benchmark fixtures
+  - `OCA_HOME`: root cache directory (default: `~/.cache/oca`)
   - `OCA_MODEL_PATH`: local base-model directory override (falls back to HF Hub ID `Qwen/Qwen3.5-9B`)
   - `OCA_TOOLS_DIR`: directory containing CLI harness installs (`opencode/bin/opencode`, `pi/bin/pi`)
   - `OCA_SWE_VENVS`: shared pure-Python venv cache for SWE-bench / SWE-smith
@@ -17,16 +18,27 @@ from pathlib import Path
 import shutil
 import tempfile
 
-ROOT = Path(__file__).resolve().parents[1]
+def _project_root() -> Path:
+    override = os.environ.get("OCA_PROJECT_ROOT", "").strip()
+    if override:
+        root = Path(override).expanduser().resolve()
+        if not (root / "protocol" / "oca-v5.json").is_file():
+            raise ValueError(f"OCA_PROJECT_ROOT does not point to a Coding Harness RL checkout: {root}")
+        return root
+
+    source_root = Path(__file__).resolve().parents[1]
+    if (source_root / "protocol" / "oca-v5.json").is_file():
+        return source_root
+    return Path.cwd()
+
+
+ROOT = _project_root()
 
 
 def oca_home() -> Path:
     env = os.environ.get("OCA_HOME", "").strip()
     if env:
         return Path(env).expanduser()
-    # Seamless backward compatibility when running on Colab with pre-populated /content
-    if os.name != "nt" and Path("/content/models/qwen35-9b").is_dir():
-        return Path("/content")
     return Path.home() / ".cache" / "oca"
 
 
