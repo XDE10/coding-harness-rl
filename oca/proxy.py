@@ -11,6 +11,7 @@ For every call the proxy:
 """
 import asyncio
 import json
+import os
 import re
 import time
 import uuid
@@ -108,6 +109,8 @@ class CaptureProxy:
         self.sampling = sampling  # temperature, top_p, enable_thinking, max_output_tokens_per_call
         self.safe_intercept = bool(safe_intercept)
         self.trials = {}
+        self._trial_sites = {}
+        self._socket_trials = {}
         self.session = None
 
     # ---------- control plane (in-process) ----------
@@ -123,6 +126,38 @@ class CaptureProxy:
 
     def pop(self, trial_id):
         return self.trials.pop(trial_id)
+
+    async def bind_trial_socket(self, trial_id, socket_path):
+        """Expose one registered trial on a dedicated Unix socket for its isolated netns bridge."""
+        if trial_id not in self.trials:
+            raise KeyError(f"unknown trial: {trial_id}")
+        if trial_id in self._trial_sites:
+            raise RuntimeError(f"trial socket already bound: {trial_id}")
+        path = os.fspath(socket_path)
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        self._socket_trials[path] = trial_id
+        site = web.UnixSite(self.runner, path)
+        try:
+            await site.start()
+        except BaseException:
+            self._socket_trials.pop(path, None)
+            raise
+        self._trial_sites[trial_id] = (site, path)
+
+    async def release_trial_socket(self, trial_id):
+        bound = self._trial_sites.pop(trial_id, None)
+        if bound is None:
+            return
+        site, path = bound
+        self._socket_trials.pop(path, None)
+        await site.stop()
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
 
     # ---------- data plane ----------
     async def models(self, request):
@@ -252,7 +287,17 @@ class CaptureProxy:
 
     async def start(self, host="127.0.0.1", port=8100):
         self.session = ClientSession(timeout=ClientTimeout(total=900))
-        app = web.Application(client_max_size=64 << 20)
+
+        @web.middleware
+        async def enforce_trial_socket(request, handler):
+            sockname = request.transport.get_extra_info("sockname") if request.transport else None
+            if isinstance(sockname, (str, bytes)):
+                allowed_trial = self._socket_trials.get(os.fsdecode(sockname))
+                if allowed_trial is None or request.match_info.get("trial") != allowed_trial:
+                    raise web.HTTPNotFound(text="unknown trial")
+            return await handler(request)
+
+        app = web.Application(client_max_size=64 << 20, middlewares=[enforce_trial_socket])
         app.router.add_get("/t/{trial}/v1/models", self.models)
         app.router.add_post("/t/{trial}/v1/chat/completions", self.chat)
         self.runner = web.AppRunner(app, access_log=None)
@@ -266,8 +311,18 @@ class CaptureProxy:
         return self
 
     async def close(self):
-        await self.runner.cleanup()
-        await self.session.close()
+        paths = [path for _, path in self._trial_sites.values()]
+        self._trial_sites.clear()
+        self._socket_trials.clear()
+        try:
+            await self.runner.cleanup()
+        finally:
+            for path in paths:
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
+            await self.session.close()
 
 
 async def _selftest():
