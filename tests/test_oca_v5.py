@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -545,6 +546,41 @@ class TestOcaV5(unittest.TestCase):
             self.assertDictEqual(prediction_export_counts(recs), {"patch_too_large": 1, "flagged": 1})
             files = export_swebench_predictions(recs, "soup", out_dir, [101])
             self.assertTrue(all(not json.loads(row)["model_patch"] for row in files[0].read_text().splitlines()))
+
+    @unittest.skipIf(os.name == "nt", "symlink creation is not reliably available on Windows CI")
+    def test_workspace_snapshot_rejects_links_and_preserves_regular_files(self):
+        from oca.rollout import WorkspaceCollectionError, _snapshot_workspace
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work, safe = root / "work", root / "safe"
+            (work / "pkg").mkdir(parents=True)
+            (work / "TASK.md").write_text("spec\n", encoding="utf-8")
+            (work / "solution.py").write_text("answer = 42\n", encoding="utf-8")
+            (work / "pkg" / "module.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+            _snapshot_workspace(work, safe)
+            self.assertEqual((safe / "solution.py").read_text(encoding="utf-8"), "answer = 42\n")
+            self.assertEqual((safe / "pkg" / "module.py").read_text(encoding="utf-8"), "VALUE = 1\n")
+
+            external = root / "host-secret"
+            external.write_text("do-not-collect\n", encoding="utf-8")
+            (work / "solution.py").unlink()
+            (work / "solution.py").symlink_to(external)
+            with self.assertRaisesRegex(WorkspaceCollectionError, r"unsupported_symlink: solution\.py"):
+                _snapshot_workspace(work, root / "unsafe-single")
+            self.assertFalse((root / "unsafe-single" / "solution.py").exists())
+
+            (work / "solution.py").unlink()
+            (work / "solution.py").write_text("answer = 42\n", encoding="utf-8")
+            (work / "pkg" / "linked.py").symlink_to(external)
+            with self.assertRaisesRegex(WorkspaceCollectionError, r"unsupported_symlink: pkg/linked\.py"):
+                _snapshot_workspace(work, root / "unsafe-repo")
+
+            (work / "pkg" / "linked.py").unlink()
+            os.mkfifo(work / "pkg" / "pipe.py")
+            with self.assertRaisesRegex(WorkspaceCollectionError, r"unsupported_file: pkg/pipe\.py"):
+                _snapshot_workspace(work, root / "unsafe-special")
 
     def test_eval_cache_rejects_stale_legacy_and_changed_adapter(self):
         from types import SimpleNamespace
