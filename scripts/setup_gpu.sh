@@ -42,10 +42,12 @@ import shutil
 import subprocess
 
 if not shutil.which("bwrap") or subprocess.run([
-    "bwrap", "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev",
-    "--unshare-pid", "--unshare-ipc", "--die-with-parent", "/bin/true",
+    "bwrap", "--die-with-parent", "--new-session",
+    "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-net", "--unshare-uts",
+    "--uid", "0", "--gid", "0", "--cap-drop", "ALL",
+    "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "/bin/true",
 ], timeout=5).returncode:
-    raise SystemExit("Working Linux bubblewrap is required for V5 rollout isolation")
+    raise SystemExit("Working Linux bubblewrap user, PID, IPC, mount, and network isolation is required")
 PY
 
 echo "[setup_gpu] 1/5 Installing package with GPU extras..."

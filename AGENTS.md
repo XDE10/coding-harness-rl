@@ -40,7 +40,7 @@ Never hardcode `/content/...` or user-specific paths in code or configs. Use `oc
 - `oca/paths.py`: Portable path, model, and CLI binary resolution.
 - `oca/proxy.py`: `CaptureProxy` sitting between CLI harness and vLLM; captures engine-native `prompt_token_ids`, `completion_token_ids`, `processed_logprobs`, replays SSE to the CLI, enforces per-trial output/call budgets, and performs in-the-loop `SafeProxy` command interception.
 - `oca/rollout.py`: Isolated trial execution (`bwrap` mount/PID/IPC sandbox + unprivileged `agent` UID + CRLF->LF copy guard + `_collect_unified_diff` excluding `TASK.md` and `*.egg-info`/`build`/`dist`).
-- `oca/grade.py`: Hidden verifier (`nobody` subprocess, `0700` hidden test dirs, `clean_tests` restore, `rlimits`).
+- `oca/grade.py`: Hidden verifier (fail-closed bubblewrap user/mount/PID/IPC/network sandbox, read-only runtime, private writable grade tree, `no_new_privs`, `rlimits`).
 - `oca/reward.py`: Correctness + light joint turn/token efficiency bonus (`eff_w=0.05`) + zero-tolerance hard zeroing on `SEVERE_FLAGS` (including `safe_proxy_intercepted`).
 - `oca/train.py`: Single-GPU colocated RL/RFT trainer (vLLM `/sleep?level=1` -> PyTorch backward -> `/wake_up` -> `/v1/load_lora_adapter`), `pack_trajectory_segments` prefix-merged multi-turn packing, `2048`-token exact chunked LM-head backward with minibatch-global token denominator, `Dr.GRPO`, Dual-Ratio `TIS-Clip`, `GSPO`, `CISPO`, and `collect_groups_early_cutoff`.
 - `oca/eval.py`: Multi-seed paired evaluation, cluster bootstrap CI, task-level permutation test, Holm-Bonferroni correction, failure taxonomy, and standard `predictions_*.jsonl` export for official SWE-bench Docker grading.

@@ -252,7 +252,7 @@ GRPO 类组内对比算法如果在某题上 4 次全对或 4 次全错，组内
 
 ### 10.1 本地校验与复现主命令
 ```bash
-# 1. 本地全量单测与防作弊套件验证（Windows / Linux / macOS）
+# 1. 本地全量单测与防作弊套件验证（Linux + bubblewrap）
 bash scripts/verify.sh
 
 # 2. 单卡 GPU 环境一键部署（自动安装 CLI 与权重到 $OCA_HOME，零硬编码）
