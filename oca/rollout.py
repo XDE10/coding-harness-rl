@@ -3,10 +3,9 @@
 Supports `single_file`, `repo_pytest`, and `swe_verified` tasks. On Linux/Colab:
 - Tightens per-trial temp workspace permissions to `0700` (preventing cross-trial peeking across
   concurrent workers);
-- Automatically wraps harness execution in `bubblewrap (bwrap)` mount/PID/IPC sandbox when supported
-  by the host kernel (keeping `runs/`, `grader/`, and sibling trial workspaces
-  invisible while still allowing loopback proxy traffic), with transparent fallback to unprivileged
-  `agent` UID isolation when container kernels disable user namespaces.
+- Wraps harness execution in a required `bubblewrap (bwrap)` mount/PID/IPC/network sandbox (keeping
+  `runs/`, `grader/`, sibling trials, host services, and external networks invisible) while carrying
+  only the trial's authenticated CaptureProxy route over a private Unix socket.
 """
 import asyncio
 import json
@@ -44,6 +43,55 @@ PROMPT_REPO = (
 
 _BWRAP_OK: bool | None = None
 _BWRAP_NET_OK: bool | None = None
+_TRIAL_PROXY_PORT = 8198
+
+# This wrapper runs inside each empty bubblewrap network namespace. The harness keeps its normal
+# localhost HTTP API, but the only bridge out of the namespace is its private CaptureProxy socket.
+_NETNS_BRIDGE = r"""
+import asyncio
+import sys
+
+socket_path, port, *command = sys.argv[1:]
+
+async def relay(client_reader, client_writer):
+    try:
+        proxy_reader, proxy_writer = await asyncio.open_unix_connection(socket_path)
+    except (ConnectionError, OSError):
+        client_writer.close()
+        await client_writer.wait_closed()
+        return
+
+    async def copy(reader, writer):
+        try:
+            while data := await reader.read(65536):
+                writer.write(data)
+                await writer.drain()
+        except (ConnectionError, OSError):
+            pass
+        finally:
+            try:
+                writer.write_eof()
+            except (AttributeError, ConnectionError, OSError):
+                pass
+
+    try:
+        await asyncio.gather(copy(client_reader, proxy_writer), copy(proxy_reader, client_writer))
+    finally:
+        proxy_writer.close()
+        client_writer.close()
+        await asyncio.gather(proxy_writer.wait_closed(), client_writer.wait_closed(), return_exceptions=True)
+
+async def main():
+    server = await asyncio.start_server(relay, "127.0.0.1", int(port))
+    try:
+        process = await asyncio.create_subprocess_exec(*command)
+        return await process.wait()
+    finally:
+        server.close()
+        await server.wait_closed()
+
+raise SystemExit(asyncio.run(main()))
+"""
 
 
 def probe_bwrap() -> bool:
@@ -94,10 +142,17 @@ def probe_bwrap_net() -> bool:
     return _BWRAP_NET_OK
 
 
-def build_bwrap_cmd(cmd: list[str], work: Path, home: Path, extra_ro_dirs: list[Path] | None = None) -> list[str]:
-    """Construct a bubblewrap command isolating filesystem visibility to system libs + this trial only."""
+def build_bwrap_cmd(cmd: list[str], work: Path, home: Path, proxy_socket: Path,
+                    extra_ro_dirs: list[Path] | None = None) -> list[str]:
+    """Construct a bubblewrap command with an empty netns and one Unix-socket proxy bridge."""
     bwrap = shutil.which("bwrap") or "bwrap"
-    args = [bwrap, "--die-with-parent", "--unshare-pid", "--unshare-ipc"]
+    bridge_python = next(
+        (path for path in ("/usr/local/bin/python3", "/usr/bin/python3") if os.path.exists(path)),
+        None,
+    )
+    if bridge_python is None:
+        raise RuntimeError("Network-isolated rollouts require python3 under /usr/local/bin or /usr/bin.")
+    args = [bwrap, "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--unshare-net"]
     for sys_ro in ("/usr", "/bin", "/lib", "/lib64", "/sbin", "/etc/alternatives", "/etc/ssl", "/etc/ld.so.cache",
                    "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/etc/passwd", "/etc/group", "/etc/hosts", "/etc/resolv.conf"):
         if os.path.exists(sys_ro):
@@ -118,7 +173,8 @@ def build_bwrap_cmd(cmd: list[str], work: Path, home: Path, extra_ro_dirs: list[
         "--bind", str(home), str(home),
         "--chdir", str(work),
         "--",
-        *cmd,
+        bridge_python, "-c", _NETNS_BRIDGE,
+        str(proxy_socket), str(_TRIAL_PROXY_PORT), *cmd,
     ]
     return args
 
@@ -136,21 +192,25 @@ def _agent_ids():
 def rollout_isolation(cfg: dict):
     r = cfg["rollout"]
     use_bwrap = bool(r.get("use_bwrap", True)) and probe_bwrap()
+    netns_available = bool(use_bwrap and probe_bwrap_net())
     ids = _agent_ids()
     if r.get("require_bwrap", False):
         if not use_bwrap:
             raise RuntimeError("This protocol requires working Linux bubblewrap. Run in a compatible environment.")
+        if not netns_available:
+            raise RuntimeError(
+                "This protocol requires bubblewrap network namespaces; refusing shared host networking."
+            )
         if os.geteuid() == 0 and ids is None:
             raise RuntimeError("When run as root, this protocol requires a dedicated unprivileged 'agent' account.")
-    return use_bwrap, ids
+    return bool(use_bwrap and netns_available), ids
 
 
 def isolation_status(cfg: dict) -> dict:
-    """Report the actual launch isolation tier separately from host `--unshare-net` capability."""
+    """Report the network-isolated launch tier used for rollout processes."""
     use_bwrap, ids = rollout_isolation(cfg)
-    # Current launch command (`build_bwrap_cmd`) shares the host network namespace so CLI reaches CaptureProxy.
     if use_bwrap:
-        tier = "bwrap_mount_only_uid" if ids else "bwrap_mount_only"
+        tier = "bwrap_netns_uid" if ids else "bwrap_netns"
     elif ids:
         tier = "uid_0700"
     else:
@@ -158,8 +218,8 @@ def isolation_status(cfg: dict) -> dict:
     return {
         "isolation_tier": tier,
         "bwrap_mount_pid_ipc": bool(use_bwrap),
-        "bwrap_netns_active": False,
-        "bwrap_netns_available": bool(probe_bwrap_net()) if use_bwrap else False,
+        "bwrap_netns_active": bool(use_bwrap),
+        "bwrap_netns_available": bool(use_bwrap),
         "agent_uid_isolated": bool(ids),
     }
 
@@ -414,18 +474,22 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
     r = cfg["rollout"]
     iso = isolation_status(cfg)
     use_bwrap, ids = rollout_isolation(cfg)
+    if not use_bwrap:
+        raise RuntimeError("Rollout execution requires an active bubblewrap network namespace.")
     harness = get_harness(harness_name)
     binary = harness.resolve_bin(cfg, bin_override)
     await harness.warmup(binary, cfg)
 
     tmp_parent = resolve_workdir_root(cfg)
-    root = Path(tempfile.mkdtemp(prefix=f"oca-{trial_id}-", dir=tmp_parent))
+    root = Path(tempfile.mkdtemp(prefix=f"oca-{secrets.token_hex(6)}-", dir=tmp_parent))
     work, home, original, protected_tests = await asyncio.to_thread(_setup_trial_fs, task, root, ids)
 
     prompt = PROMPT_REPO if task.kind in ("repo_pytest", "swe_verified") else PROMPT_SINGLE
-    # Route through an unguessable per-trial nonce so sibling processes cannot hijack another trial's proxy URL
-    route_id = f"{trial_id}-{secrets.token_hex(4)}"
-    base_url = f"{proxy.base}/t/{route_id}/v1"
+    # The harness sees only a loopback bridge inside its empty netns; the bridge reaches this trial's
+    # route over a dedicated Unix socket, which remains usable without exposing host networking.
+    route_id = f"{trial_id}-{secrets.token_hex(16)}"
+    proxy_socket = home / ".oca-capture-proxy.sock"
+    base_url = f"http://127.0.0.1:{_TRIAL_PROXY_PORT}/t/{route_id}/v1"
     cmd, env = harness.prepare(home, base_url, binary, prompt, cfg)
 
     # Prepend per-task venv bin dir if present (for SWE-bench Verified / SWE-smith pure-Python repos)
@@ -453,7 +517,7 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
         bin_prefix = bin_path.resolve().parent.parent
         if str(bin_prefix) not in ("/", "/usr", "/usr/local", "/opt", str(Path.home())):
             extra_ro.append(bin_prefix)
-    exec_cmd = build_bwrap_cmd(cmd, work, home, extra_ro_dirs=extra_ro or None) if use_bwrap else cmd
+    exec_cmd = build_bwrap_cmd(cmd, work, home, proxy_socket, extra_ro_dirs=extra_ro or None)
 
     budget = {"max_model_calls": r["max_model_calls"], "max_output_tokens_per_trial": r["max_output_tokens_per_trial"]}
     safe_intercept = bool(r.get("safe_intercept", False))
@@ -464,6 +528,10 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
         safe_intercept=safe_intercept, protected_paths=["TASK.md", *protected_tests],
         protect_repo_tests=protect_repo_tests, allow_requests_lib=allow_requests_lib,
     )
+    await proxy.bind_trial_socket(route_id, proxy_socket)
+    os.chmod(proxy_socket, 0o600)
+    if ids:
+        os.chown(proxy_socket, *ids)
 
     def demote():
         os.setsid()
@@ -480,11 +548,18 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
 
     started = time.time()
     timed_out = False
-    proc = await asyncio.create_subprocess_exec(
-        *exec_cmd, cwd=work, env=env,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        preexec_fn=None if os.name == "nt" else demote,
-    )
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *exec_cmd, cwd=work, env=env,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            preexec_fn=None if os.name == "nt" else demote,
+        )
+    except BaseException:
+        await proxy.release_trial_socket(route_id)
+        proxy.trials.pop(route_id, None)
+        if not keep_workdir:
+            shutil.rmtree(root, ignore_errors=True)
+        raise
     try:
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=r["timeout_seconds"])
     except asyncio.TimeoutError:
@@ -504,12 +579,14 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
             await proc.wait()
         except Exception:
             pass
+        await proxy.release_trial_socket(route_id)
         proxy.trials.pop(route_id, None)
         if not keep_workdir:
             shutil.rmtree(root, ignore_errors=True)
         raise
 
     wall = time.time() - started
+    await proxy.release_trial_socket(route_id)
     trial = proxy.pop(route_id)
 
     from .benchmarks.swe_verified import is_swe_verified_eval_task

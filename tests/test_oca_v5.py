@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from aiohttp import ClientSession, web
+from aiohttp import ClientSession, UnixConnector, web
 
 try:
     import numpy as np
@@ -714,12 +714,52 @@ class TestOcaV5(unittest.TestCase):
             self.assertEqual((result["status"], result["passed"], result["total"]), ("fail", 27, 28), result)
 
     def test_required_rollout_isolation_rejects_missing_bubblewrap(self):
-        from oca.rollout import rollout_isolation
+        from oca.rollout import build_bwrap_cmd, rollout_isolation
 
         with patch("oca.rollout.probe_bwrap", return_value=False):
             with self.assertRaisesRegex(RuntimeError, "requires working Linux bubblewrap"):
                 rollout_isolation({"rollout": {"require_bwrap": True}})
             self.assertFalse(rollout_isolation({"rollout": {"require_bwrap": False}})[0])
+
+        with patch("oca.rollout.probe_bwrap", return_value=True), \
+             patch("oca.rollout.probe_bwrap_net", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "requires bubblewrap network namespaces"):
+                rollout_isolation({"rollout": {"require_bwrap": True}})
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work, home = root / "repo", root / "home"
+            work.mkdir()
+            home.mkdir()
+            socket_path = home / "proxy.sock"
+            wrapped = build_bwrap_cmd(["/bin/echo", "ok"], work, home, socket_path)
+            self.assertIn("--unshare-net", wrapped)
+            self.assertIn(wrapped[wrapped.index("--") + 1], ("/usr/local/bin/python3", "/usr/bin/python3"))
+            self.assertEqual(wrapped[-4:], [str(socket_path), "8198", "/bin/echo", "ok"])
+
+    def test_trial_unix_socket_is_route_bound(self):
+        async def _check():
+            with tempfile.TemporaryDirectory() as td:
+                socket_path = Path(td) / "trial.sock"
+                proxy = await CaptureProxy(
+                    "http://127.0.0.1:1",
+                    {"temperature": 0.8, "top_p": 1.0, "max_output_tokens_per_call": 16},
+                ).start(port=0)
+                proxy.register("allowed", "base", 1, {"max_model_calls": 1, "max_output_tokens_per_trial": 16})
+                proxy.register("sibling", "base", 2, {"max_model_calls": 1, "max_output_tokens_per_trial": 16})
+                await proxy.bind_trial_socket("allowed", socket_path)
+                try:
+                    connector = UnixConnector(path=str(socket_path))
+                    async with ClientSession(connector=connector) as session:
+                        async with session.get("http://localhost/t/allowed/v1/models") as response:
+                            self.assertEqual(response.status, 200)
+                        async with session.get("http://localhost/t/sibling/v1/models") as response:
+                            self.assertEqual(response.status, 404)
+                finally:
+                    await proxy.release_trial_socket("allowed")
+                    await proxy.close()
+
+        asyncio.run(_check())
 
     @unittest.skipUnless(HAS_TORCH, "torch required for LM-head integration check")
     def test_lm_head_chunk_gradients_match_full_trajectory_objective(self):
