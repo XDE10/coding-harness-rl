@@ -27,7 +27,13 @@ import tempfile
 import time
 
 from .. import CONFIG, ROOT
-from ..grade import _limits, _parse_pytest_counts, _safe_copy_tree
+from ..grade import (
+    _limits,
+    _OutputLimitExceeded,
+    _parse_pytest_counts,
+    _run_supervised,
+    _safe_copy_tree,
+)
 from ..provenance import atomic_json
 from ..tasks import frozen_task_ids, load
 
@@ -500,12 +506,16 @@ def grade_swe_dir(
                        "-o", "cache_dir=/tmp/oca_pytest_cache_unused", "-p", "no:cacheprovider", *targets]
 
         try:
-            proc = subprocess.run(
-                cmd, capture_output=True, timeout=timeout, cwd=tmp_p, env=env,
+            proc = _run_supervised(
+                cmd, timeout=timeout, cwd=tmp_p, env=env,
                 preexec_fn=None if os.name == "nt" else _limits(cpu_s),
             )
         except subprocess.TimeoutExpired:
             return {"status": "test_timeout", "swe_grader_protocol": grader_protocol,
+                    "passed": 0, "total": 0, "wall_seconds": round(time.monotonic() - started, 3)}
+        except _OutputLimitExceeded:
+            return {"status": "test_error", "detail": "grader output limit exceeded",
+                    "swe_grader_protocol": grader_protocol,
                     "passed": 0, "total": 0, "wall_seconds": round(time.monotonic() - started, 3)}
 
     out = proc.stdout.decode(errors="replace")
