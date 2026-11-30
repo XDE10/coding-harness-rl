@@ -26,7 +26,7 @@ python -m pip install -e .
 bash scripts/verify.sh
 ```
 
-For GPU runs, use Linux with working bubblewrap, Node.js 20.6 or later, and an 80–96 GB GPU as used in the V5 experiments. Run setup from a dedicated unprivileged account; the script refuses root execution before installing registry packages. Setup downloads the base weights and recommended adapter.
+For GPU runs, use Linux with working bubblewrap, Node.js 20.6 or later, and an 80–96 GB GPU as used in the V5 experiments. V5 rollouts also require delegated cgroup-v2 CPU, memory, PID, and I/O controllers plus at least 16 GiB free on a tmpfs workdir (normally `/dev/shm`). The default uses the process's current cgroup; a deployment with a separate delegated subtree can set `rollout.resource_limits.cgroup_root` in its protocol JSON. Run setup from a dedicated unprivileged account; the script refuses root execution before installing registry packages. Setup downloads the base weights and recommended adapter.
 
 The published V5 suites require explicit trusted-reproduction mode while the test suites migrate to isolated grading. Use the following commands only with submissions you trust.
 
@@ -83,7 +83,7 @@ python -m pip install -e .
 bash scripts/verify.sh
 ```
 
-GPU 实验需要 Linux、可用的 bubblewrap、Node.js 20.6 或更高版本。V5 使用 80–96 GB 显存的 GPU。请使用独立的非特权账户运行部署；脚本会在安装 registry 软件包之前拒绝 root 执行。部署脚本会下载基座与推荐 adapter。
+GPU 实验需要 Linux、可用的 bubblewrap、Node.js 20.6 或更高版本。V5 使用 80–96 GB 显存的 GPU，并要求已委派 cgroup v2 的 CPU、内存、PID、I/O 控制器，以及至少有 16 GiB 可用空间的 tmpfs 工作目录（通常为 `/dev/shm`）。默认使用当前进程的 cgroup；若部署使用独立的委派子树，可在协议 JSON 中设置 `rollout.resource_limits.cgroup_root`。请使用独立的非特权账户运行部署；脚本会在安装 registry 软件包之前拒绝 root 执行。部署脚本会下载基座与推荐 adapter。
 
 V5 测试套件在迁移期间需要显式开启可信复现模式。仅在信任提交代码时使用以下命令。
 
