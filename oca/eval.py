@@ -348,6 +348,8 @@ def _regrade_persisted_trial(path: Path, record: dict, task, cfg: dict) -> dict:
             artifact_error = "repo_pytest model_patch missing"
         elif kind == "single_file" and not isinstance(final_solution, str):
             artifact_error = "single_file final_solution missing"
+        elif kind == "single_file" and not record.get("final_solution_complete") and len(final_solution) == 16000:
+            artifact_error = "legacy single_file final_solution may be truncated"
         elif kind not in ("repo_pytest", "single_file") and not is_swe_verified_eval_task(task):
             artifact_error = f"unsupported {kind or 'unknown'} trial kind"
         else:
@@ -526,12 +528,23 @@ def main():
     ap.add_argument("--allow-runtime-lora", action="store_true",
                     help="Explicitly authorize runtime LoRA HTTP hot-swapping during eval (static --lora-modules is default)")
     args = ap.parse_args()
+    _validate_eval_paths(args, ap)
     with output_lock(args.out_dir), output_lock(engine_dir(args.vllm_url)):
-        run_eval(args, ap)
+        _run_eval(args, ap)
+
+
+def _validate_eval_paths(args, ap):
+    if args.concurrency < 1:
+        ap.error("--concurrency must be at least 1")
+    if args.base_dir is not None:
+        base_dir = args.base_dir.resolve()
+        out_dir = args.out_dir.resolve()
+        if out_dir != base_dir and out_dir.is_relative_to(base_dir):
+            ap.error("--out-dir must be outside an external --base-dir")
 
 
 def run_eval(args, ap):
-    # External --base-dir is strictly read-only: never create lockfiles, directories, or exports inside it.
+    _validate_eval_paths(args, ap)
     return _run_eval(args, ap)
 
 
@@ -673,9 +686,17 @@ def _run_eval(args, ap):
         grade_err = sum(1 for r in recs if not r.get("error") and (r.get("grade_infra_error") or is_grader_infra_verdict(r.get("grade"))))
         return run_err, grade_err
 
-    expected_trials = len(tasks) * len(args.seeds)
+    expected_keys = {(task.id, seed) for task in tasks for seed in args.seeds}
+    expected_trials = len(expected_keys)
+
+    def _count_missing(recs: list[dict]) -> int:
+        valid_keys = {(r["task_id"], r["seed"]) for r in recs
+                      if not r.get("error") and not r.get("grade_infra_error")
+                      and not is_grader_infra_verdict(r.get("grade"))}
+        return len(expected_keys - valid_keys)
+
     base_run_err, base_grade_err = _count_infra_issues(base_recs)
-    base_missing = base_run_err + base_grade_err
+    base_missing = _count_missing(base_recs)
     if base_missing > 0:
         print(f"[eval WARNING] base arm has {base_missing}/{expected_trials} errored/grader-infra trials "
               f"(run_err={base_run_err}, grade_infra={base_grade_err})!", flush=True)
@@ -714,7 +735,7 @@ def _run_eval(args, ap):
         if any(r.get("kind") == "swe_verified" for r in lora_recs):
             export_swebench_predictions(lora_recs, name, args.out_dir, args.seeds)
         arm_run_err, arm_grade_err = _count_infra_issues(lora_recs)
-        arm_missing = arm_run_err + arm_grade_err
+        arm_missing = _count_missing(lora_recs)
         if arm_missing > 0:
             print(f"[eval WARNING] arm '{name}' has {arm_missing}/{expected_trials} errored/grader-infra trials "
                   f"(run_err={arm_run_err}, grade_infra={arm_grade_err})!", flush=True)
@@ -731,8 +752,19 @@ def _run_eval(args, ap):
         )
         comp["prediction_export"] = prediction_export_counts(lora_recs)
         report["comparisons"][name] = comp
-        print(f"\n=== COMPARISON ({args.harness}) vs {name} ===", flush=True)
-        print(json.dumps({k: v for k, v in comp.items() if k not in ("base", "lora")}, indent=2), flush=True)
+
+    out_file = args.out_dir / "eval_report.json"
+    incomplete_file = args.out_dir / "eval_report_incomplete.json"
+    report["manifest_fingerprint"] = fingerprint(manifest)
+    if base_missing or any(c["missing_or_errored_trials"] for c in report["comparisons"].values()):
+        for comp in report["comparisons"].values():
+            for field in ("delta_pass_at_1_ci95_pp", "task_level_permutation_p",
+                          "trial_level_mcnemar_p_exploratory"):
+                comp.pop(field)
+        report["incomplete"] = True
+        atomic_json(incomplete_file, report)
+        out_file.unlink(missing_ok=True)
+        raise SystemExit(f"Evaluation incomplete; saved diagnostics to {incomplete_file}")
 
     # Apply Holm-Bonferroni FWER adjustment across all evaluated arms
     raw_ps = {k: v["task_level_permutation_p"] for k, v in report["comparisons"].items()}
@@ -740,9 +772,12 @@ def _run_eval(args, ap):
     for k, adj_p in adj_ps.items():
         report["comparisons"][k]["holm_bonferroni_p_adj"] = adj_p
 
-    out_file = args.out_dir / "eval_report.json"
-    report["manifest_fingerprint"] = fingerprint(manifest)
+    for name, comp in report["comparisons"].items():
+        print(f"\n=== COMPARISON ({args.harness}) vs {name} ===", flush=True)
+        print(json.dumps({k: v for k, v in comp.items() if k not in ("base", "lora")}, indent=2), flush=True)
+
     atomic_json(out_file, report)
+    incomplete_file.unlink(missing_ok=True)
     print(f"\nSaved full evaluation report to {out_file}", flush=True)
 
 

@@ -140,8 +140,9 @@ def _probe_harness_version(name: str, command: str) -> str:
         # mini-swe-agent v2.0.0 registers a Typer CLI without a `--version` flag.
         # Prefer querying the launcher's own Python interpreter (shebang) so version binds to the actual binary.
         try:
-            first_line = cmd_path.read_text(encoding="utf-8", errors="ignore").splitlines()[0]
-        except (OSError, IndexError):
+            with cmd_path.open("rb") as launcher:
+                first_line = launcher.readline(4096).decode("utf-8", errors="replace")
+        except OSError:
             first_line = ""
         if first_line.startswith("#!") and "python" in first_line.lower():
             shebang_parts = first_line[2:].strip().split()
@@ -153,6 +154,7 @@ def _probe_harness_version(name: str, command: str) -> str:
                 )
                 if probe.returncode == 0 and probe.stdout.strip():
                     return probe.stdout.strip()
+                raise ValueError(f"Cannot determine mini-swe-agent version using launcher {command!r}")
         try:
             return version("mini-swe-agent")
         except PackageNotFoundError as exc:
