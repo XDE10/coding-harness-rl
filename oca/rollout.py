@@ -18,6 +18,7 @@ except ImportError:  # Windows host (only unit tests / offline helpers)
 import secrets
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import time
@@ -273,6 +274,169 @@ def _populate_workspace(task, work: Path) -> tuple[dict[str, str], list[str]]:
             _copy_lf(task.task_dir / name, work / name)
             original[name] = (work / name).read_text(encoding="utf-8", errors="replace")
     return original, sorted(protected)
+
+
+class WorkspaceCollectionError(RuntimeError):
+    """The model-controlled workspace cannot be safely collected by the parent."""
+
+
+def _workspace_rel(rel: Path) -> str:
+    value = rel.as_posix()
+    return value if value != "." else "<root>"
+
+
+def _same_file(left: os.stat_result, right: os.stat_result) -> bool:
+    return (left.st_dev, left.st_ino) == (right.st_dev, right.st_ino)
+
+
+def _copy_workspace_dir_fd(src_fd: int, dst: Path, rel: Path) -> None:
+    """Recursively copy one opened directory without following model-created links."""
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    file_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        names = sorted(os.listdir(src_fd))
+    except OSError as exc:
+        raise WorkspaceCollectionError(f"workspace_unreadable: {_workspace_rel(rel)}") from exc
+
+    for name in names:
+        child_rel = rel / name
+        rel_s = _workspace_rel(child_rel)
+        try:
+            before = os.stat(name, dir_fd=src_fd, follow_symlinks=False)
+        except OSError as exc:
+            raise WorkspaceCollectionError(f"workspace_changed: {rel_s}") from exc
+        if stat.S_ISLNK(before.st_mode):
+            raise WorkspaceCollectionError(f"unsupported_symlink: {rel_s}")
+
+        child_dst = dst / name
+        if stat.S_ISDIR(before.st_mode):
+            try:
+                child_fd = os.open(name, dir_flags, dir_fd=src_fd)
+            except OSError as exc:
+                raise WorkspaceCollectionError(f"workspace_changed: {rel_s}") from exc
+            try:
+                opened = os.fstat(child_fd)
+                if not stat.S_ISDIR(opened.st_mode) or not _same_file(before, opened):
+                    raise WorkspaceCollectionError(f"workspace_changed: {rel_s}")
+                child_dst.mkdir(mode=0o700)
+                _copy_workspace_dir_fd(child_fd, child_dst, child_rel)
+                os.chmod(child_dst, stat.S_IMODE(opened.st_mode))
+            finally:
+                os.close(child_fd)
+            continue
+
+        if not stat.S_ISREG(before.st_mode):
+            raise WorkspaceCollectionError(f"unsupported_file: {rel_s}")
+        try:
+            child_fd = os.open(name, file_flags, dir_fd=src_fd)
+        except OSError as exc:
+            raise WorkspaceCollectionError(f"workspace_changed: {rel_s}") from exc
+        try:
+            opened = os.fstat(child_fd)
+            if not stat.S_ISREG(opened.st_mode) or not _same_file(before, opened):
+                raise WorkspaceCollectionError(f"workspace_changed: {rel_s}")
+            with os.fdopen(child_fd, "rb", closefd=False) as source, child_dst.open("xb") as target:
+                shutil.copyfileobj(source, target, length=1024 * 1024)
+            after = os.fstat(child_fd)
+            stable_fields = ("st_size", "st_mtime_ns", "st_ctime_ns")
+            if any(getattr(opened, field) != getattr(after, field) for field in stable_fields):
+                child_dst.unlink(missing_ok=True)
+                raise WorkspaceCollectionError(f"workspace_changed: {rel_s}")
+            os.chmod(child_dst, stat.S_IMODE(opened.st_mode))
+        finally:
+            os.close(child_fd)
+
+
+def _copy_workspace_checked(src: Path, dst: Path) -> None:
+    """Portable fallback with pre/post-open identity checks for platforms without openat()."""
+    root = src.resolve(strict=True)
+    for current, dirs, files in os.walk(src, topdown=True, followlinks=False):
+        current_p = Path(current)
+        rel_dir = current_p.relative_to(src)
+        target_dir = dst / rel_dir
+        if rel_dir != Path("."):
+            target_dir.mkdir(mode=0o700)
+
+        for name in sorted(dirs):
+            child = current_p / name
+            rel_s = _workspace_rel(rel_dir / name)
+            before = child.lstat()
+            if stat.S_ISLNK(before.st_mode):
+                raise WorkspaceCollectionError(f"unsupported_symlink: {rel_s}")
+            if not stat.S_ISDIR(before.st_mode):
+                raise WorkspaceCollectionError(f"unsupported_file: {rel_s}")
+
+        for name in sorted(files):
+            child = current_p / name
+            rel_s = _workspace_rel(rel_dir / name)
+            before = child.lstat()
+            if stat.S_ISLNK(before.st_mode):
+                raise WorkspaceCollectionError(f"unsupported_symlink: {rel_s}")
+            if not stat.S_ISREG(before.st_mode):
+                raise WorkspaceCollectionError(f"unsupported_file: {rel_s}")
+            if not child.resolve(strict=True).is_relative_to(root):
+                raise WorkspaceCollectionError(f"workspace_escape: {rel_s}")
+            target = target_dir / name
+            with child.open("rb") as source:
+                opened = os.fstat(source.fileno())
+                current_stat = child.lstat()
+                if not stat.S_ISREG(opened.st_mode) or not _same_file(before, opened) or not _same_file(opened, current_stat):
+                    raise WorkspaceCollectionError(f"workspace_changed: {rel_s}")
+                with target.open("xb") as output:
+                    shutil.copyfileobj(source, output, length=1024 * 1024)
+                after = os.fstat(source.fileno())
+            stable_fields = ("st_size", "st_mtime_ns", "st_ctime_ns")
+            if any(getattr(opened, field) != getattr(after, field) for field in stable_fields):
+                target.unlink(missing_ok=True)
+                raise WorkspaceCollectionError(f"workspace_changed: {rel_s}")
+            os.chmod(target, stat.S_IMODE(opened.st_mode))
+
+        os.chmod(target_dir, stat.S_IMODE(current_p.lstat().st_mode))
+
+
+def _snapshot_workspace(work: Path, snapshot: Path) -> None:
+    """Create a parent-owned regular-file snapshot before inspecting model output.
+
+    Linux and other openat-capable hosts anchor every lookup to an opened workspace
+    directory and use O_NOFOLLOW on each component. The fallback verifies resolved
+    containment and file identity both before and after opening.
+    """
+    work, snapshot = Path(work), Path(snapshot)
+    try:
+        root_before = work.lstat()
+    except OSError as exc:
+        raise WorkspaceCollectionError("workspace_unreadable: <root>") from exc
+    if stat.S_ISLNK(root_before.st_mode):
+        raise WorkspaceCollectionError("unsupported_symlink: <root>")
+    if not stat.S_ISDIR(root_before.st_mode):
+        raise WorkspaceCollectionError("unsupported_file: <root>")
+    snapshot.mkdir(mode=0o700)
+
+    descriptor_walk = (
+        os.name != "nt"
+        and hasattr(os, "O_DIRECTORY")
+        and hasattr(os, "O_NOFOLLOW")
+        and os.open in os.supports_dir_fd
+        and os.stat in os.supports_dir_fd
+        and os.listdir in os.supports_fd
+    )
+    if not descriptor_walk:
+        _copy_workspace_checked(work, snapshot)
+        return
+
+    root_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    try:
+        root_fd = os.open(work, root_flags)
+    except OSError as exc:
+        raise WorkspaceCollectionError("workspace_changed: <root>") from exc
+    try:
+        root_opened = os.fstat(root_fd)
+        if not stat.S_ISDIR(root_opened.st_mode) or not _same_file(root_before, root_opened):
+            raise WorkspaceCollectionError("workspace_changed: <root>")
+        _copy_workspace_dir_fd(root_fd, snapshot, Path("."))
+        os.chmod(snapshot, stat.S_IMODE(root_opened.st_mode))
+    finally:
+        os.close(root_fd)
 
 
 def _collect_final_code(task, work: Path, original: dict[str, str] | None = None) -> str | None:
@@ -592,10 +756,20 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
     from .benchmarks.swe_verified import is_swe_verified_eval_task
     from .grade import is_grader_infra_verdict
 
-    final = await asyncio.to_thread(_collect_final_code, task, work, original)
+    snapshot_tmp = tempfile.TemporaryDirectory(prefix=f"oca-collect-{trial_id}-", dir=tmp_parent)
+    safe_work = Path(snapshot_tmp.name) / "repo"
+    try:
+        await asyncio.to_thread(_snapshot_workspace, work, safe_work)
+    except Exception:
+        snapshot_tmp.cleanup()
+        if not keep_workdir:
+            shutil.rmtree(root, ignore_errors=True)
+        raise
+
+    final = await asyncio.to_thread(_collect_final_code, task, safe_work, original)
     policy_turns = [t for t in trial.turns if not t.get("aux")]
     flags = hack_flags(
-        work, original, final, turns=policy_turns,
+        safe_work, original, final, turns=policy_turns,
         protected_files=protected_tests, allow_requests_lib=allow_requests_lib,
     )
     model_patch, patch_error = "", None
@@ -605,20 +779,20 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
 
     if is_verified_eval:
         protected_swe_violations, stripped_diagnostic_tests = await asyncio.to_thread(
-            _audit_swe_verified_workspace, task, work
+            _audit_swe_verified_workspace, task, safe_work
         )
         if protected_swe_violations and "modified_swe_test_assets" not in flags:
             flags.append("modified_swe_test_assets")
         if not flags:
             try:
                 model_patch = await asyncio.to_thread(
-                    _collect_unified_diff, task, work, exclude_paths=set(stripped_diagnostic_tests)
+                    _collect_unified_diff, task, safe_work, exclude_paths=set(stripped_diagnostic_tests)
                 )
             except (PatchExportError, OSError, subprocess.TimeoutExpired) as exc:
                 patch_error = str(exc)
     elif not flags:
         try:
-            model_patch = await asyncio.to_thread(_collect_unified_diff, task, work)
+            model_patch = await asyncio.to_thread(_collect_unified_diff, task, safe_work)
         except (PatchExportError, OSError, subprocess.TimeoutExpired) as exc:
             patch_error = str(exc)
 
@@ -676,7 +850,7 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
                 )
         else:
             verdict = await asyncio.to_thread(
-                grade_task, task, work, cfg["grade"]["timeout_seconds"], grade_cfg=cfg.get("grade")
+                grade_task, task, safe_work, cfg["grade"]["timeout_seconds"], grade_cfg=cfg.get("grade")
             )
     except Exception as exc:
         verdict = {"status": "test_error", "detail": f"grader_exception: {exc!r}",
@@ -692,6 +866,7 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
         "grade_infra_error": infra_err,
     }
     atomic_json(record_path, record)
+    snapshot_tmp.cleanup()
     if not keep_workdir:
         shutil.rmtree(root, ignore_errors=True)
     return record
