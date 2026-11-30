@@ -5,10 +5,16 @@
 #   OCA_MODEL_ID    (default: Qwen/Qwen3.5-9B)
 #   OCA_HF_ADAPTERS (default: XDE10/Qwen3.5-9B-Harness-Adapters-v5)
 #   DOWNLOAD_ADAPTER=1 to also download the recommended pretrained `soup_v5_pi_qr_svd` adapter from HuggingFace.
+# Run this script from a dedicated unprivileged account; registry installs are never allowed as root.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
+
+if (( EUID == 0 )); then
+  echo "[setup_gpu] Refusing to install registry packages as root; run setup as a dedicated unprivileged user." >&2
+  exit 1
+fi
 
 if [ "$(uname -s)" != "Linux" ]; then
   echo "[setup_gpu] Linux is required for GPU rollout isolation." >&2
@@ -32,21 +38,16 @@ DOWNLOAD_ADAPTER="${DOWNLOAD_ADAPTER:-1}"
 
 mkdir -p "$OCA_HOME/models" "$OCA_TOOLS_DIR" "$OCA_HOME/adapters"
 python3 - <<'PY'
-import os
-import pwd
 import shutil
 import subprocess
 
 if not shutil.which("bwrap") or subprocess.run([
-    "bwrap", "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev",
-    "--unshare-pid", "--unshare-ipc", "--die-with-parent", "/bin/true",
+    "bwrap", "--die-with-parent", "--new-session",
+    "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-net", "--unshare-uts",
+    "--uid", "0", "--gid", "0", "--cap-drop", "ALL",
+    "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "/bin/true",
 ], timeout=5).returncode:
-    raise SystemExit("Working Linux bubblewrap is required for V5 rollout isolation")
-if os.geteuid() == 0:
-    try:
-        pwd.getpwnam("agent")
-    except KeyError:
-        raise SystemExit("Create a dedicated unprivileged 'agent' account before running setup as root")
+    raise SystemExit("Working Linux bubblewrap user, PID, IPC, mount, and network isolation is required")
 PY
 
 echo "[setup_gpu] 1/5 Installing package with GPU extras..."

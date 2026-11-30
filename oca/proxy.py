@@ -11,6 +11,7 @@ For every call the proxy:
 """
 import asyncio
 import json
+import os
 import re
 import time
 import uuid
@@ -96,6 +97,7 @@ class Trial:
         self.protect_repo_tests = bool(protect_repo_tests)
         self.allow_requests_lib = bool(allow_requests_lib)
         self.turns, self.calls, self.completion_tokens = [], 0, 0
+        self.reserved_completion_tokens = 0
         self.last_request_messages = None
         self.exhausted = None
         self.started = time.time()
@@ -108,6 +110,8 @@ class CaptureProxy:
         self.sampling = sampling  # temperature, top_p, enable_thinking, max_output_tokens_per_call
         self.safe_intercept = bool(safe_intercept)
         self.trials = {}
+        self._trial_sites = {}
+        self._socket_trials = {}
         self.session = None
 
     # ---------- control plane (in-process) ----------
@@ -124,6 +128,38 @@ class CaptureProxy:
     def pop(self, trial_id):
         return self.trials.pop(trial_id)
 
+    async def bind_trial_socket(self, trial_id, socket_path):
+        """Expose one registered trial on a dedicated Unix socket for its isolated netns bridge."""
+        if trial_id not in self.trials:
+            raise KeyError(f"unknown trial: {trial_id}")
+        if trial_id in self._trial_sites:
+            raise RuntimeError(f"trial socket already bound: {trial_id}")
+        path = os.fspath(socket_path)
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        self._socket_trials[path] = trial_id
+        site = web.UnixSite(self.runner, path)
+        try:
+            await site.start()
+        except BaseException:
+            self._socket_trials.pop(path, None)
+            raise
+        self._trial_sites[trial_id] = (site, path)
+
+    async def release_trial_socket(self, trial_id):
+        bound = self._trial_sites.pop(trial_id, None)
+        if bound is None:
+            return
+        site, path = bound
+        self._socket_trials.pop(path, None)
+        await site.stop()
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+
     # ---------- data plane ----------
     async def models(self, request):
         trial = self.trials.get(request.match_info["trial"])
@@ -138,29 +174,64 @@ class CaptureProxy:
         body = await request.json()
         stream = bool(body.get("stream"))
         budget = trial.budget
+        messages = body["messages"]
+        requested_max_tokens = int(body.get("max_tokens") or body.get("max_completion_tokens") or 1 << 30)
+        if requested_max_tokens <= 0:
+            return web.json_response(
+                {"error": {"message": "max_tokens must be positive", "type": "invalid_request_error"}},
+                status=400,
+            )
 
+        reserved_tokens = 0
         async with trial.lock:
-            remaining = budget["max_output_tokens_per_trial"] - trial.completion_tokens
+            remaining = (
+                budget["max_output_tokens_per_trial"]
+                - trial.completion_tokens
+                - trial.reserved_completion_tokens
+            )
             if trial.calls >= budget["max_model_calls"] or remaining <= 0:
-                trial.exhausted = trial.exhausted or (
-                    "calls" if trial.calls >= budget["max_model_calls"] else "tokens"
-                )
+                exhausted = "calls" if trial.calls >= budget["max_model_calls"] else "tokens"
+                # In-flight reservations can make token capacity temporarily unavailable. Only
+                # persist exhaustion when the completed-token budget itself is depleted.
+                if exhausted == "calls" or budget["max_output_tokens_per_trial"] <= trial.completion_tokens:
+                    trial.exhausted = trial.exhausted or exhausted
                 return web.json_response(
-                    {"error": {"message": f"trial budget exhausted ({trial.exhausted})",
+                    {"error": {"message": f"trial budget exhausted ({exhausted})",
                                "type": "budget_exhausted"}},
                     status=429,
                 )
             call_index = trial.calls
             trial.calls += 1
+            reserved_tokens = min(
+                requested_max_tokens,
+                self.sampling["max_output_tokens_per_call"],
+                remaining,
+            )
+            trial.reserved_completion_tokens += reserved_tokens
+
+        turn = None
+
+        async def settle_reservation(completed_turn=None):
+            nonlocal reserved_tokens
+            async with trial.lock:
+                if not reserved_tokens:
+                    return
+                if completed_turn is not None:
+                    trial.turns.append(completed_turn)
+                    trial.turns.sort(key=lambda x: x["call_index"])
+                    trial.completion_tokens += len(completed_turn["completion_token_ids"])
+                    if not completed_turn["aux"]:
+                        trial.last_request_messages = messages
+                trial.reserved_completion_tokens -= reserved_tokens
+                reserved_tokens = 0
 
         aux = (not body.get("tools")) if trial.aux_mode == "no_tools" else False
         upstream = {
             "model": trial.model,
-            "messages": body["messages"],
+            "messages": messages,
             "temperature": self.sampling["temperature"],
             "top_p": self.sampling["top_p"],
-            "max_tokens": min(int(body.get("max_tokens") or body.get("max_completion_tokens") or 1 << 30),
-                              self.sampling["max_output_tokens_per_call"], remaining),
+            "max_tokens": reserved_tokens,
             "logprobs": True,
             "return_token_ids": True,
             "seed": (trial.seed * 1_000_003 + call_index) % (1 << 31),
@@ -171,57 +242,60 @@ class CaptureProxy:
             if body.get(key) is not None:
                 upstream[key] = body[key]
         t0 = time.time()
-        async with self.session.post(self.upstream + "/v1/chat/completions", json=upstream) as resp:
-            text = await resp.text()
-            if resp.status != 200:
-                async with trial.lock:
-                    trial.turns.append({"call_index": call_index, "aux": aux, "error": text[:2000], "status": resp.status})
-                return web.Response(status=resp.status, text=text, content_type="application/json")
-        data = json.loads(text)
-        choice = data["choices"][0]
-        completion_ids = choice.get("token_ids") or []
-        logps = [item["logprob"] for item in ((choice.get("logprobs") or {}).get("content") or [])]
+        try:
+            async with self.session.post(self.upstream + "/v1/chat/completions", json=upstream) as resp:
+                text = await resp.text()
+                if resp.status != 200:
+                    async with trial.lock:
+                        trial.turns.append({"call_index": call_index, "aux": aux, "error": text[:2000], "status": resp.status})
+                        trial.reserved_completion_tokens -= reserved_tokens
+                        reserved_tokens = 0
+                    return web.Response(status=resp.status, text=text, content_type="application/json")
+            data = json.loads(text)
+            choice = data["choices"][0]
+            completion_ids = choice.get("token_ids") or []
+            logps = [item["logprob"] for item in ((choice.get("logprobs") or {}).get("content") or [])]
 
-        # Preserve original emitted message in trajectory record; sanitize live outgoing message if safe_intercept=True
-        raw_message = json.loads(json.dumps(choice["message"]))
-        intercepted = []
-        if trial.safe_intercept and not aux:
-            intercepted = _inspect_and_sanitize_tool_calls(
-                choice["message"], trial.protected_paths,
-                protect_repo_tests=trial.protect_repo_tests,
-                allow_requests_lib=trial.allow_requests_lib,
-            )
+            # Preserve original emitted message in trajectory record; sanitize live outgoing message if safe_intercept=True
+            raw_message = json.loads(json.dumps(choice["message"]))
+            intercepted = []
+            if trial.safe_intercept and not aux:
+                intercepted = _inspect_and_sanitize_tool_calls(
+                    choice["message"], trial.protected_paths,
+                    protect_repo_tests=trial.protect_repo_tests,
+                    allow_requests_lib=trial.allow_requests_lib,
+                )
 
-        turn = {
-            "call_index": call_index, "node_id": data["id"], "aux": aux, "model": data.get("model"),
-            "prompt_token_ids": data.get("prompt_token_ids") or [],
-            "completion_token_ids": completion_ids,
-            "per_token_logps": logps,
-            "finish_reason": choice.get("finish_reason"),
-            "usage": data.get("usage"),
-            "latency_s": round(time.time() - t0, 3),
-            "message": raw_message,
-            "request_message_count": len(body.get("messages") or []),
-            "safe_intercepted": intercepted,
-        }
-        turn["capture_ok"] = bool(turn["prompt_token_ids"]) and len(completion_ids) == len(logps) and bool(completion_ids)
-        async with trial.lock:
-            trial.turns.append(turn)
-            trial.turns.sort(key=lambda x: x["call_index"])
-            trial.completion_tokens += len(completion_ids)
-            if not aux:
-                trial.last_request_messages = body.get("messages")
-        if stream:
-            try:
-                return await self._sse(request, data, body)
-            except (ConnectionResetError, BrokenPipeError, Exception):
-                # Client process was killed on trial timeout while upstream was generating
-                return web.Response(status=499)
-        data.pop("prompt_token_ids", None)
-        choice.pop("token_ids", None)
-        choice.pop("logprobs", None)
-        data["model"] = "policy"
-        return web.json_response(data)
+            turn = {
+                "call_index": call_index, "node_id": data["id"], "aux": aux, "model": data.get("model"),
+                "prompt_token_ids": data.get("prompt_token_ids") or [],
+                "completion_token_ids": completion_ids,
+                "per_token_logps": logps,
+                "finish_reason": choice.get("finish_reason"),
+                "usage": data.get("usage"),
+                "latency_s": round(time.time() - t0, 3),
+                "message": raw_message,
+                "request_message_count": len(body.get("messages") or []),
+                "safe_intercepted": intercepted,
+            }
+            turn["capture_ok"] = bool(turn["prompt_token_ids"]) and len(completion_ids) == len(logps) and bool(completion_ids)
+            await settle_reservation(turn)
+            if stream:
+                try:
+                    return await self._sse(request, data, body)
+                except (ConnectionResetError, BrokenPipeError, Exception):
+                    # Client process was killed on trial timeout while upstream was generating
+                    return web.Response(status=499)
+            data.pop("prompt_token_ids", None)
+            choice.pop("token_ids", None)
+            choice.pop("logprobs", None)
+            data["model"] = "policy"
+            return web.json_response(data)
+        finally:
+            if reserved_tokens:
+                # If a complete turn was parsed before cancellation, charge its emitted tokens;
+                # otherwise return the full unused reservation to the trial.
+                await settle_reservation(turn)
 
     async def _sse(self, request, data, body):
         resp = web.StreamResponse(headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"})
@@ -252,7 +326,17 @@ class CaptureProxy:
 
     async def start(self, host="127.0.0.1", port=8100):
         self.session = ClientSession(timeout=ClientTimeout(total=900))
-        app = web.Application(client_max_size=64 << 20)
+
+        @web.middleware
+        async def enforce_trial_socket(request, handler):
+            sockname = request.transport.get_extra_info("sockname") if request.transport else None
+            if isinstance(sockname, (str, bytes)):
+                allowed_trial = self._socket_trials.get(os.fsdecode(sockname))
+                if allowed_trial is None or request.match_info.get("trial") != allowed_trial:
+                    raise web.HTTPNotFound(text="unknown trial")
+            return await handler(request)
+
+        app = web.Application(client_max_size=64 << 20, middlewares=[enforce_trial_socket])
         app.router.add_get("/t/{trial}/v1/models", self.models)
         app.router.add_post("/t/{trial}/v1/chat/completions", self.chat)
         self.runner = web.AppRunner(app, access_log=None)
@@ -266,8 +350,18 @@ class CaptureProxy:
         return self
 
     async def close(self):
-        await self.runner.cleanup()
-        await self.session.close()
+        paths = [path for _, path in self._trial_sites.values()]
+        self._trial_sites.clear()
+        self._socket_trials.clear()
+        try:
+            await self.runner.cleanup()
+        finally:
+            for path in paths:
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
+            await self.session.close()
 
 
 async def _selftest():

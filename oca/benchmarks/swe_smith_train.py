@@ -6,7 +6,7 @@ Schema reality (verified live against Hugging Face `SWE-bench/SWE-smith-py`):
 - `patch` is the BUG-INTRODUCING mutation patch: applying `patch` to `HEAD` creates the buggy visible
   workspace (`tasks/<id>/`), and reversing `patch` (`git apply -R`) restores the gold fix.
 - Strictly blacklists all 12 `SWE-bench/SWE-bench_Verified` repositories (0% repo contamination!).
-- Installs each repo's lightweight pure-Python dependencies into a cached `uv venv` and verifies
+- Installs each repo's explicit lightweight dependencies into a cached `uv venv` and verifies
   every task (`buggy` fails F2P, `gold` passes 100% F2P+P2P) before admitting into `manifest.json`.
 """
 from __future__ import annotations
@@ -108,44 +108,33 @@ def pin_mirror(repo: Path, commit: str) -> None:
     subprocess.run([*git, "checkout", "--detach", commit], timeout=30, check=True, capture_output=True)
 
 
-def _ensure_smith_venv(venv_root: Path, slug: str, mirror: Path, extra_deps: list[str], py_version: str = "3.11") -> Path:
-    """Create cached Python 3.11 `uv venv` with ONLY third-party deps (uninstalls repo itself so workspace wins)."""
+def _ensure_smith_venv(venv_root: Path, slug: str, extra_deps: list[str], py_version: str = "3.11") -> Path:
+    """Create a cached venv from explicit binary dependencies; never install benchmark source."""
     vdir = venv_root / f"smith_{slug}_py{py_version.replace('.', '')}"
     py = vdir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    marker = vdir / ".oca_venv_ready_v2"
+    marker = vdir / ".oca_venv_ready_v3"
     if py.is_file() and marker.is_file():
         return vdir
+    # v2 environments installed the benchmark checkout and may retain files produced by its build hooks.
+    if vdir.exists():
+        shutil.rmtree(vdir)
     vdir.mkdir(parents=True, exist_ok=True)
     uv = shutil.which("uv")
-    pkg_guess = slug.split("_")[-1].replace("_", "-")
+    deps = list(dict.fromkeys(["pytest", *extra_deps]))
     if uv:
         uv_py_dir = venv_root / "_uv_python"
         uv_py_dir.mkdir(parents=True, exist_ok=True)
         uv_env = {**os.environ, "UV_PYTHON_INSTALL_DIR": str(uv_py_dir)}
         subprocess.run([uv, "venv", "--clear", "--python", py_version, str(vdir)],
                        check=True, timeout=120, env=uv_env)
-        subprocess.run([uv, "pip", "install", "--python", str(py), "-q", "pytest", *extra_deps],
+        subprocess.run([uv, "pip", "install", "--python", str(py), "-q", "--only-binary", ":all:", *deps],
                        check=False, timeout=300, env=uv_env)
-        # Pull transitive deps via repo metadata, then uninstall repo package itself so PYTHONPATH workspace ALWAYS wins
-        rc_i = subprocess.run(
-            [uv, "pip", "install", "--python", str(py), "-q", "--no-build-isolation", str(mirror)],
-            capture_output=True, timeout=240, env=uv_env,
-        ).returncode
-        if rc_i == 0:
-            subprocess.run([uv, "pip", "uninstall", "--python", str(py), "-q", pkg_guess],
-                           check=False, timeout=60, env=uv_env)
-            pp = mirror / "pyproject.toml"
-            if pp.is_file():
-                import re
-                m = re.search(r'(?m)^\s*name\s*=\s*["\']([^"\']+)["\']', pp.read_text(encoding="utf-8", errors="replace"))
-                if m and m.group(1).lower() != pkg_guess.lower():
-                    subprocess.run([uv, "pip", "uninstall", "--python", str(py), "-q", m.group(1)],
-                                   check=False, timeout=60, env=uv_env)
         if os.name != "nt":
             subprocess.run(["chmod", "-R", "a+rX", str(uv_py_dir), str(vdir)], check=False)
     else:
         subprocess.run([sys.executable, "-m", "venv", str(vdir)], check=True, timeout=120)
-        subprocess.run([str(py), "-m", "pip", "install", "-q", "pytest", *extra_deps], check=False, timeout=300)
+        subprocess.run([str(py), "-m", "pip", "install", "-q", "--only-binary", ":all:", *deps],
+                       check=False, timeout=300)
         if os.name != "nt":
             subprocess.run(["chmod", "-R", "a+rX", str(vdir)], check=False)
     marker.write_text("ok\n", encoding="utf-8")
@@ -232,7 +221,7 @@ def build_swe_smith_train(
             if commit != "HEAD":
                 pin_mirror(mirror, commit)
             extra_deps = PREFERRED_SMITH_REPOS.get(norm_repo, [])
-            vdir = _ensure_smith_venv(venv_root, slug, mirror, extra_deps)
+            vdir = _ensure_smith_venv(venv_root, slug, extra_deps)
         except Exception as e:
             print(f"  [skip {raw_repo}] setup err: {e}", flush=True)
             continue
@@ -300,14 +289,14 @@ def build_swe_smith_train(
                 (gdir / "swe_spec.json").write_text(json.dumps(swe_spec, indent=2) + "\n", encoding="utf-8")
 
             # Verify gate: buggy workspace MUST fail cleanly, reversing bug_patch (GOLD) MUST pass 100%
-            res_bug = grade_swe_dir(gdir, tdir, timeout=45, venv_dir=vdir, apply_gold=False)
+            res_bug = grade_swe_dir(gdir, tdir, timeout=45, venv_dir=vdir, apply_gold=False, allow_legacy=True)
             if res_bug["status"] != "fail":
                 print(f"  [rej {iid}] bug status={res_bug['status']} detail={res_bug.get('detail','')} tail={(res_bug.get('stdout_tail','')+res_bug.get('stderr',''))[-160:]}", flush=True)
                 shutil.rmtree(tdir, ignore_errors=True)
                 shutil.rmtree(gdir, ignore_errors=True)
                 consecutive_errs += 1
                 continue
-            res_gold = grade_swe_dir(gdir, tdir, timeout=45, venv_dir=vdir, apply_gold=True)
+            res_gold = grade_swe_dir(gdir, tdir, timeout=45, venv_dir=vdir, apply_gold=True, allow_legacy=True)
             if res_gold["status"] != "pass":
                 print(f"  [rej {iid}] gold status={res_gold['status']} detail={res_gold.get('detail','')} tail={(res_gold.get('stdout_tail','')+res_gold.get('stderr',''))[-160:]}", flush=True)
                 shutil.rmtree(tdir, ignore_errors=True)
