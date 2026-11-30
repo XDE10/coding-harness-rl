@@ -536,6 +536,7 @@ def run_eval(args, ap):
 
 
 def _run_eval(args, ap):
+    from ._isolated_grading import ISOLATED_GRADER_PROTOCOL, has_isolated_suite, prepare_grading_config
     from .benchmarks.swe_verified import resolve_swe_task_protocol, validate_frozen_subset
     from .grade import is_grader_infra_verdict
     from .provenance import (
@@ -566,6 +567,7 @@ def _run_eval(args, ap):
         ap.error("Evaluation requires at least one task and unique seeds")
     if args.split == "swe_verified" and args.kind in ("", "swe_verified") and not args.source_filter:
         validate_frozen_subset(tasks)
+    cfg = prepare_grading_config(cfg, tasks)
 
     rollout_isolation(cfg)
     iso = isolation_status(cfg)
@@ -594,7 +596,9 @@ def _run_eval(args, ap):
         role="eval", enable_sleep_mode=False, lora_mode=lora_mode, static_loras=static_lora_digests,
     )
     engine_for_cache = {k: v for k, v in engine.items() if k != "static_loras"}
-    swe_protocols = sorted({resolve_swe_task_protocol(t, cfg.get("grade"))[0] for t in tasks if t.kind == "swe_verified"})
+    swe_protocols = sorted({ISOLATED_GRADER_PROTOCOL if has_isolated_suite(t.grader_dir)
+                            else resolve_swe_task_protocol(t, cfg.get("grade"))[0]
+                            for t in tasks if t.kind == "swe_verified"})
     swe_protocol = swe_protocols[0] if len(swe_protocols) == 1 else (",".join(swe_protocols) if swe_protocols else None)
     # Concurrency is intentionally excluded from trial identity (`run_core`) so `--allow-mixed-concurrency`
     # can resume a strict-mode run without invalidating prior valid terminal records.

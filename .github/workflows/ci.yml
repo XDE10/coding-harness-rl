@@ -25,6 +25,7 @@ jobs:
       - name: Run unit tests & 10-attack adversarial anti-hack suite
         env:
           OCA_REQUIRE_TORCH: "1"
+          OCA_REQUIRE_ISOLATED_GRADING_TEST: "1"
         run: bash scripts/verify.sh
       - name: Build and smoke-test the installed wheel outside the checkout
         shell: bash

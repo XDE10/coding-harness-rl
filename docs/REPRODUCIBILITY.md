@@ -3,7 +3,7 @@
 ## Run the published seed2 configuration
 
 ```bash
-HARNESS=pi STEPS=50 LOSS_MODE=tis_clip LORA_SEED=2027 ROLLOUT_SEED=102 \
+OCA_ALLOW_LEGACY_GRADING=1 HARNESS=pi STEPS=50 LOSS_MODE=tis_clip LORA_SEED=2027 ROLLOUT_SEED=102 \
   OUT_DIR=./runs/v5_pi_seed2 bash scripts/run_train.sh
 ```
 
@@ -40,6 +40,12 @@ For the cross-harness Super Adapter, supply one Pi checkpoint and one OpenCode c
 - The **~40 GiB** figure is the training-phase reserved peak in the historical measurements. The report also records a rollout observation of **~91 GiB** for the 96 GB setup. The **0.11 s** figure refers to LoRA load/unload, and the **12–13.5×** figure is the ratio of raw turns to packed segments. Training telemetry records `<6` admitted groups on `25/50` steps in `v5_pi_drgrpo_tis` (`10` total cancelled groups) and `26/50` in `v5_pi_turn_credit`, alongside rising late-stage zero-variance drops (`3.6 → 5.5/step`). Throughput and minimum memory for another hardware setup require a measured comparison.
 
 ## Fresh paired evaluation
+
+Repository and SWE grading default to isolated suites. A task with no `tests_isolated` suite stops before rollout. Use `OCA_ALLOW_LEGACY_GRADING=1` when reproducing V5 with trusted submissions and the historical test suites. This mode runs the unmigrated pytest and Django suites with the submission in the same interpreter. Set a fresh output directory when changing grading modes. The run manifest records the selected mode and suite fingerprints.
+
+To migrate a suite, place trusted pytest tests under `<grader_dir>/tests_isolated/`. Use `submission.call("package.module", "callable", *args, **kwargs)` from the `submission` fixture. Each call starts a fresh, network-isolated Linux bubblewrap worker and returns either `{"value": ...}` or `{"raises": "ExceptionName"}`. The controller owns the expected results and pytest assertions. Fixture setup and parametrization remain available on the controller. For richer objects or a stateful sequence within a test, an optional `<grader_dir>/submission_adapter.py` may expose a generic operation through `submission.call("oca_submission_adapter", "operation", ...)`. The adapter is visible to the worker. Keep expected results, test cases, and scoring decisions in the trusted suite.
+
+For SWE tasks, the isolated worker receives the same candidate patch applied to the clean checkout. Port the behavior checked by the official test patch to external assertions. Tests that import the candidate Django application directly or monkeypatch its live objects require an adapter or a change in test design. Record the isolated grades under `isolated-json-pytest-v1` and validate both failing and passing controls before comparing them with the historical grades.
 
 The evaluation writes a run manifest, fingerprinted trial records, `eval_report.json`, a trajectory audit and, for SWE, one predictions file per arm and seed. Key evaluation invariants enforced in code:
 - **Engine isolation**: `eval.py` always disables `VLLM_SERVER_DEV_MODE` / `--enable-sleep-mode` (stripping inherited env vars), binds `role: "eval"`, `enable_lora`, and static alias weight digests in `engine_identity`, verifies `/v1/models` advertises all configured static aliases on cold start, defaults to static `--lora-modules` (runtime LoRA hot-swap requires explicit `--allow-runtime-lora` AND active netns isolation — blocked on `bwrap_mount_only` hosts), and never sends `/wake_up` when reusing an eval server.
