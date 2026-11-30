@@ -206,11 +206,15 @@ def grade_repo(grader_dir: Path, work_dir: Path, timeout: int = 15, tests_subdir
                    stdout_tail=out[-1500:], stderr=err)
 
 
-def grade_task(task, work_dir: Path, timeout: int = 15):
+def grade_task(task, work_dir: Path, timeout: int = 15, *, cpu_limit: int | None = None,
+               model_patch: str | None = None, grade_cfg: dict | None = None):
     kind = getattr(task, "kind", "single_file")
     if kind == "swe_verified":
-        from .benchmarks.swe_verified import grade_swe_workspace
-        return grade_swe_workspace(task, work_dir, timeout=max(timeout, 60))
+        from .benchmarks.swe_verified import grade_swe_workspace, resolve_swe_grade_budgets
+        wall_t, cpu_t = resolve_swe_grade_budgets(grade_cfg, fallback_timeout=timeout)
+        if cpu_limit is not None:
+            cpu_t = cpu_limit
+        return grade_swe_workspace(task, work_dir, timeout=wall_t, cpu_limit=cpu_t, model_patch=model_patch)
     if kind == "repo_pytest":
         return grade_repo(task.grader_dir, work_dir, timeout=timeout, venv_dir=getattr(task, "venv_dir", None))
     return grade_file(task.grader_dir, Path(work_dir) / "solution.py", timeout=timeout)

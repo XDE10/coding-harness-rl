@@ -1,12 +1,10 @@
-"""veRL `AgentLoopBase` adapter wrapping `oca.proxy.CaptureProxy` + unmodified OpenCode / Pi CLI harnesses.
+"""EXPERIMENTAL veRL `AgentLoopBase` trajectory-adapter prototype for OpenCode / Pi coding harnesses.
 
-Allows mounting real terminal coding agents directly inside `verl`'s asynchronous rollout worker
-(`actor_rollout_ref.rollout.mode=async`, `agent_loop_config_path=oca/verl_bridge/harness_grpo.yaml`)
-while preserving exact engine token IDs, processed behaviour logprobs, and loss masks (`response_mask`:
-`1` on assistant generations, `0` on tool outputs / user turns).
-
-Gracefully falls back to lightweight dataclass shims when `verl` is not installed locally so unit
-tests verify the exact token-alignment contract on CPU.
+Status: EXPERIMENTAL / NOT end-to-end verified against a live veRL cluster.
+- `trajectory_to_verl_output()` is CPU unit-tested and preserves exact engine token IDs, processed
+  behaviour logprobs, and loss masks (`response_mask`: `1` on assistant tokens, `0` on env tokens).
+- `HarnessAgentLoop.run()` is a minimal standalone prototype wrapper; integrating with a pinned veRL
+  release requires wiring `self.config` and `self.server_manager` and validating end-to-end on GPU.
 """
 from __future__ import annotations
 
@@ -119,7 +117,7 @@ def trajectory_to_verl_output(
 
 
 class HarnessAgentLoop(AgentLoopBase):
-    """Drop-in `verl` AgentLoop executing unmodified OpenCode / Pi CLI harnesses through CaptureProxy."""
+    """Experimental prototype `verl` AgentLoop executing OpenCode / Pi CLI harnesses via CaptureProxy."""
 
     async def run(self, sampling_params: dict[str, Any], **kwargs) -> AgentLoopOutput:
         from .. import CONFIG
@@ -127,7 +125,12 @@ class HarnessAgentLoop(AgentLoopBase):
         from ..rollout import run_trial
         from ..tasks import by_id
 
-        task_id = kwargs["task_id"]
+        task = kwargs.get("task")
+        if task is None:
+            task_id = kwargs.get("task_id")
+            if not task_id:
+                raise ValueError("HarnessAgentLoop.run() requires either `task` or `task_id`")
+            task = by_id()[task_id]
         harness_name = kwargs.get("harness", "opencode")
         vllm_url = kwargs.get("vllm_url", "http://127.0.0.1:8000")
         served_model = kwargs.get("served_model", CONFIG["model"]["served_name"])
@@ -137,7 +140,6 @@ class HarnessAgentLoop(AgentLoopBase):
 
         cfg = dict(CONFIG)
         cfg["rollout"] = {**CONFIG["rollout"], **{k: v for k, v in sampling_params.items() if k in CONFIG["rollout"]}}
-        task = kwargs.get("task") or by_id()[task_id]
 
         owns_proxy = proxy is None
         if owns_proxy:

@@ -43,7 +43,9 @@
     "require_bwrap": true
   },
   "grade": {
-    "timeout_seconds": 60
+    "timeout_seconds": 60,
+    "swe_timeout_seconds": 90,
+    "swe_cpu_seconds": 90
   },
   "train": {
     "group_size": 4,

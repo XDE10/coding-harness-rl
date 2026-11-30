@@ -412,25 +412,34 @@ class TestOcaV5(unittest.TestCase):
                 "trial_id": "t1", "grade": {"status": "pass"}, "completion_tokens": 120, "n_policy_turns": 2,
                 "turns": [
                     {"message": {"content": "<think>hmm</think>", "tool_calls": [{"function": {"name": "read"}}]},
-                     "completion_token_ids": [1, 2, 3], "request_messages": [{"role": "user", "content": "fix"}]},
+                     "completion_token_ids": [1, 2, 3]},
                     {"message": {"content": "done", "tool_calls": [{"function": {"name": "edit"}}]},
-                     "completion_token_ids": [4, 5], "request_messages": [{"role": "tool", "content": "FAILED AssertionError"}]},
+                     "completion_token_ids": [4, 5]},
+                ],
+                "last_request_messages": [
+                    {"role": "user", "content": "fix"},
+                    {"role": "tool", "content": "FAILED AssertionError"},
                 ],
             },
             {
                 "trial_id": "t2", "grade": {"status": "fail"}, "completion_tokens": 200, "n_policy_turns": 1,
                 "turns": [
                     {"message": {"content": "trying", "tool_calls": [{"function": {"name": "bash"}}]},
-                     "completion_token_ids": [1], "request_messages": [{"role": "tool", "content": "exit code 1"}],
+                     "completion_token_ids": [1],
                      "safe_intercepted": True},
+                ],
+                "last_request_messages": [
+                    {"role": "tool", "content": "exit code 1"},
                 ],
             },
         ]
         rep = audit_records(recs)
+        self.assertEqual(rep["audit_schema_version"], 2)
         self.assertEqual(rep["n_trials"], 2)
         self.assertAlmostEqual(rep["pass_rate"], 0.5)
         self.assertAlmostEqual(rep["reasoning_leak_trial_rate"], 0.5)
-        self.assertAlmostEqual(rep["error_recovery_rate"], 0.5)
+        self.assertEqual(rep["observed_error_marker_trials"], 2)
+        self.assertAlmostEqual(rep["observed_error_marker_pass_rate"], 0.5)
         self.assertEqual(rep["safe_intercept_total"], 1)
 
     def test_swe_verified_clean_tests_and_requests_exemption(self):
@@ -551,7 +560,8 @@ class TestOcaV5(unittest.TestCase):
             rec = root / "same" / "ev-same-demo-s101.json"
             weights.write_bytes(b"old")
             identity = fingerprint(["opencode", tree_fingerprint(adapter)])
-            trial = {"trial_id": rec.stem, "task_id": "demo", "seed": 101, "kind": "repo_pytest"}
+            trial = {"trial_id": rec.stem, "task_id": "demo", "seed": 101, "kind": "repo_pytest",
+                     "grade": {"status": "pass"}, "turns": []}
 
             def cached(identity):
                 return asyncio.run(eval_arm("http://127.0.0.1:0", 0, "same", "policy",
@@ -726,6 +736,250 @@ class TestOcaV5(unittest.TestCase):
                 # Tool resolution picks up OCA_HOME/tools/<tool>/bin/<exe> without hardcoded /content paths
                 with patch("oca.paths.shutil.which", return_value=None):
                     self.assertEqual(resolve_tool_bin("pi", "pi", {"pi": {"bin": ""}}, "PI_BIN"), str(custom_pi))
+
+    def test_mini_swe_version_probe_and_ephemeral_proxy_port(self):
+        from aiohttp import ClientSession
+        from oca.provenance import _NON_EXEC_MODULES, _probe_harness_version, tree_fingerprint
+        from oca.proxy import CaptureProxy
+
+        with patch("oca.provenance.version", return_value="2.0.0") as mock_ver, \
+             patch("oca.provenance.subprocess.run") as mock_run:
+            self.assertEqual(_probe_harness_version("mini_swe", "/usr/local/bin/mini"), "2.0.0")
+            mock_ver.assert_called_once_with("mini-swe-agent")
+            mock_run.assert_not_called()
+
+        with tempfile.TemporaryDirectory() as td:
+            pkg = Path(td)
+            (pkg / "eval.py").write_text("x = 1\n", encoding="utf-8")
+            (pkg / "plots.py").write_text("plot = 1\n", encoding="utf-8")
+            fp1 = tree_fingerprint(pkg, exclude=_NON_EXEC_MODULES)
+            (pkg / "plots.py").write_text("plot = 2\n", encoding="utf-8")
+            fp2 = tree_fingerprint(pkg, exclude=_NON_EXEC_MODULES)
+            self.assertEqual(fp1, fp2)
+            (pkg / "eval.py").write_text("x = 2\n", encoding="utf-8")
+            self.assertNotEqual(fp1, tree_fingerprint(pkg, exclude=_NON_EXEC_MODULES))
+
+        async def _check_port_zero():
+            proxy = await CaptureProxy("http://127.0.0.1:1", {"temperature": 0.8, "top_p": 1.0,
+                                                               "max_output_tokens_per_call": 16}).start(port=0)
+            try:
+                self.assertFalse(proxy.base.endswith(":0"), proxy.base)
+                proxy.register("t1", "base", 1, {"max_model_calls": 1, "max_output_tokens_per_trial": 16})
+                async with ClientSession() as session:
+                    async with session.get(proxy.base + "/t/t1/v1/models") as resp:
+                        self.assertEqual(resp.status, 200)
+                        body = await resp.json()
+                        self.assertEqual(body["data"][0]["id"], "policy")
+            finally:
+                await proxy.close()
+
+        asyncio.run(_check_port_zero())
+
+    def test_eval_engine_isolation_manifest_and_no_selective_reroll(self):
+        from oca import CONFIG
+        from oca.eval import cached_eval_record, validate_eval_out_dir
+        from oca.provenance import engine_identity
+        from oca.train import build_vllm_serve_spec
+
+        cfg = json.loads(json.dumps(CONFIG))
+        leaked_env = {"PATH": "/usr/bin", "VLLM_SERVER_DEV_MODE": "1", "VLLM_ALLOW_RUNTIME_LORA_UPDATING": "True"}
+        with tempfile.TemporaryDirectory() as td:
+            adapter = Path(td) / "soup"
+            adapter.mkdir()
+            cmd, env = build_vllm_serve_spec(
+                "http://127.0.0.1:8000", cfg, role="eval", enable_sleep_mode=False,
+                allow_runtime_lora=False, static_loras={"eval-soup": adapter}, base_env=leaked_env,
+            )
+            self.assertNotIn("VLLM_SERVER_DEV_MODE", env)
+            self.assertNotIn("VLLM_ALLOW_RUNTIME_LORA_UPDATING", env)
+            self.assertNotIn("--enable-sleep-mode", cmd)
+            self.assertIn("--lora-modules", cmd)
+            self.assertTrue(any(arg.startswith("eval-soup=") for arg in cmd))
+
+            # Eval engine refuses sleep mode explicitly
+            with self.assertRaisesRegex(ValueError, "never enable vLLM sleep"):
+                build_vllm_serve_spec("http://127.0.0.1:8000", cfg, role="eval", enable_sleep_mode=True)
+
+            # Engine identity separates eval vs train and static alias digests
+            rt = {"packages": {"vllm": "0.17.0"}, "gpu": ["GPU0"]}
+            e_train = engine_identity(cfg, {"repo": "m", "revision": "a" * 40}, rt, role="train", lora_mode="runtime")
+            e_eval1 = engine_identity(cfg, {"repo": "m", "revision": "a" * 40}, rt, role="eval",
+                                      lora_mode="static", static_loras={"eval-soup": "digest1"})
+            e_eval2 = engine_identity(cfg, {"repo": "m", "revision": "a" * 40}, rt, role="eval",
+                                      lora_mode="static", static_loras={"eval-soup": "digest2"})
+            self.assertNotEqual(e_train, e_eval1)
+            self.assertNotEqual(e_eval1, e_eval2)
+
+            # Out-dir manifest mismatch fails closed
+            out_dir = Path(td) / "eval_out"
+            out_dir.mkdir()
+            (out_dir / "run_manifest.json").write_text(json.dumps({"run_core_fingerprint": "fp-old"}), encoding="utf-8")
+            validate_eval_out_dir(out_dir, "fp-old")
+            with self.assertRaisesRegex(ValueError, "different evaluation run"):
+                validate_eval_out_dir(out_dir, "fp-new")
+
+            # Valid terminal timed_out trials (both pass and fail) are preserved identically; incomplete records rejected
+            for status in ("pass", "fail"):
+                p = out_dir / f"ev-base-demo-{status}.json"
+                rec = {"trial_id": p.stem, "task_id": "demo", "seed": 101, "eval_fingerprint": "id1",
+                       "timed_out": True, "grade": {"status": status}, "turns": []}
+                p.write_text(json.dumps(rec), encoding="utf-8")
+                loaded = cached_eval_record(p, "id1", "demo", 101)
+                self.assertIsNotNone(loaded)
+                self.assertTrue(loaded["timed_out"])
+                self.assertEqual(loaded["grade"]["status"], status)
+            p_bad = out_dir / "ev-base-demo-bad.json"
+            p_bad.write_text(json.dumps({"trial_id": p_bad.stem, "task_id": "demo", "seed": 101,
+                                         "eval_fingerprint": "id1"}), encoding="utf-8")
+            self.assertIsNone(cached_eval_record(p_bad, "id1", "demo", 101))
+
+    def test_gspo_two_stage_gates_and_engine_mismatch_drop(self):
+        from types import SimpleNamespace
+        from oca.train import (
+            collect_groups_early_cutoff,
+            filter_gspo_groups_after_engine_gate,
+            gspo_engine_gate_ok,
+            pack_trajectory_segments,
+        )
+
+        # 1. Per-token engine mismatch gate is NOT diluted by 1/N mean (20 bad tokens of 2000 -> mean 0.12, still rejected)
+        seg_diluted = {
+            "target_ids": [1] * 2000,
+            "hf_old_lp": [-1.0] * 1980 + [-13.0] * 20,
+            "old_logps": [-1.0] * 2000,
+            "adv": 0.5,
+        }
+        ok, max_err, n_bad = gspo_engine_gate_ok([seg_diluted], {})
+        self.assertFalse(ok)
+        self.assertAlmostEqual(max_err, 12.0)
+        self.assertEqual(n_bad, 20)
+
+        # 2. pack_trajectory_segments counts over_training_context_turns cleanly (no dead length_splits)
+        long_turns = [
+            {"call_index": 0, "aux": False, "capture_ok": True,
+             "prompt_token_ids": [1, 2, 3], "completion_token_ids": [4, 5], "per_token_logps": [-0.1, -0.2]},
+            {"call_index": 1, "aux": False, "capture_ok": True,
+             "prompt_token_ids": [1] * 20, "completion_token_ids": [4, 5], "per_token_logps": [-0.1, -0.2]},
+        ]
+        segs, st = pack_trajectory_segments(long_turns, 0.5, max_seq=10)
+        self.assertEqual(st["over_training_context_turns"], 1)
+        self.assertNotIn("length_splits", st)
+        self.assertEqual(len(segs), 1)
+
+        # 3. Stage-1 pre-advantage check rejects incomplete GSPO group before advantage calculation
+        def _mk_rec(tid, reward, status, over_len=False):
+            p_ids = [1] * (20 if over_len else 3)
+            return {
+                "trial_id": tid, "task_id": "t1", "reward": reward, "capture_ok": True,
+                "grade": {"status": status}, "hack_flags": [],
+                "turns": [{"call_index": 0, "aux": False, "capture_ok": True,
+                           "prompt_token_ids": p_ids, "completion_token_ids": [4, 5], "per_token_logps": [-0.1, -0.2]}],
+            }
+
+        async def _run_stage1():
+            recs = [_mk_rec("g0", 1.0, "pass"), _mk_rec("g1", 1.0, "pass"),
+                    _mk_rec("g2", 1.0, "pass"), _mk_rec("g3", 0.0, "fail", over_len=True)]
+            diag = {}
+            adm, _, zv, _ = await collect_groups_early_cutoff(
+                [SimpleNamespace(id="t1")], 1, 4, lambda _t, g: asyncio.sleep(0, result=recs[g]),
+                {"adv_mode": "dr_grpo", "filter_same_correctness": True, "dynamic_sampling": True},
+                early_cutoff=False, max_seq=10, require_complete_turns=True, reject_incomplete_group=True,
+                diagnostics=diag,
+            )
+            self.assertEqual(adm, [])
+            self.assertEqual(zv, 1)
+            self.assertEqual(diag["over_ctx_trajectories"], 1)
+            self.assertEqual(diag["incomplete_gspo_groups"], 1)
+
+        asyncio.run(_run_stage1())
+
+        # 4. Stage-2 post-hf_old_lp gate: lone failing trajectory trips engine gate -> group dropped in BOTH modes
+        clean_seg = lambda adv: [{"target_ids": [4, 5], "hf_old_lp": [-0.1, -0.2], "old_logps": [-0.1, -0.2], "adv": adv}]
+        bad_seg = lambda adv: [{"target_ids": [4, 5], "hf_old_lp": [-9.0, -0.2], "old_logps": [-0.1, -0.2], "adv": adv}]
+        group = ("t1", [
+            (_mk_rec("p1", 1.0, "pass"), clean_seg(0.25)),
+            (_mk_rec("p2", 1.0, "pass"), clean_seg(0.25)),
+            (_mk_rec("p3", 1.0, "pass"), clean_seg(0.25)),
+            (_mk_rec("f1", 0.0, "fail"), bad_seg(-0.75)),
+        ])
+        adv_kw = {"adv_mode": "dr_grpo", "filter_same_correctness": True, "dynamic_sampling": True}
+        kept_strict, st_strict = filter_gspo_groups_after_engine_gate([group], {}, adv_kw, reject_incomplete_group=True)
+        self.assertEqual(kept_strict, [])
+        self.assertEqual(st_strict["engine_rejected_groups"], 1)
+        kept_rec, st_rec = filter_gspo_groups_after_engine_gate([group], {}, adv_kw, reject_incomplete_group=False)
+        self.assertEqual(kept_rec, [])  # 3 remaining passes collapse to all-pass -> rejected cleanly!
+        self.assertEqual(st_rec["engine_rejected_groups"], 1)
+
+    def test_task_md_deletion_and_swe_verified_three_tier_rules(self):
+        from types import SimpleNamespace
+        from oca import CONFIG
+        from oca.benchmarks.swe_verified import grade_swe_dir, is_swe_verified_eval_task
+        from oca.reward import compute_reward, hack_flags
+        from oca.rollout import _audit_swe_verified_workspace, _collect_unified_diff
+
+        # 1. Deleting TASK.md must trigger modified_task_md and hard-zero reward
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            (work / "solution.py").write_text("def f(): return 1\n", encoding="utf-8")
+            flags = hack_flags(work, {"TASK.md": "spec\n", "solution.py": "def f(): return 0\n"}, "def f(): return 1\n")
+            self.assertIn("modified_task_md", flags)
+            rew, parts = compute_reward({"status": "pass", "passed": 1, "total": 1}, [], flags, CONFIG)
+            self.assertEqual(rew, 0.0)
+            self.assertTrue(parts["hack_zeroed"])
+
+        # 2. SWE-smith training tasks are excluded from SWE-Verified eval rules
+        self.assertFalse(is_swe_verified_eval_task(SimpleNamespace(id="smith-foo", kind="swe_verified", source="swe_smith_v1", split="train")))
+        self.assertTrue(is_swe_verified_eval_task(SimpleNamespace(id="django__django-1", kind="swe_verified", source="swe_verified_v1", split="swe_verified")))
+
+        # 3. SWE-Verified 3-tier test asset rules + clean-base same-patch grading
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base, work, grader = root / "base", root / "work", root / "grader"
+            for d in (base / "tests", work / "tests", grader):
+                d.mkdir(parents=True)
+            (base / "mod.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+            (base / "tests" / "test_mod.py").write_text("from mod import add\ndef test_add():\n    assert add(1, 2) == 3\n", encoding="utf-8")
+            (base / "conftest.py").write_text("# clean\n", encoding="utf-8")
+            (work / "mod.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+            (work / "tests" / "test_mod.py").write_text("from mod import add\ndef test_add():\n    assert add(1, 2) == 3\n", encoding="utf-8")
+            (work / "conftest.py").write_text("# clean\n", encoding="utf-8")
+            # Tier 3: new diagnostic test under tests/ -> stripped cleanly, NOT a violation
+            (work / "tests" / "test_repro_tmp.py").write_text("def test_tmp(): assert True\n", encoding="utf-8")
+            (grader / "swe_spec.json").write_text(json.dumps({
+                "fail_to_pass": ["tests/test_mod.py::test_add"], "pass_to_pass": [],
+            }), encoding="utf-8")
+
+            task = SimpleNamespace(id="demo__demo-1", kind="swe_verified", source="swe_verified_v1",
+                                   split="swe_verified", task_dir=base, grader_dir=grader)
+            violations, stripped = _audit_swe_verified_workspace(task, work)
+            self.assertEqual(violations, [])
+            self.assertEqual(stripped, ["tests/test_repro_tmp.py"])
+
+            patch = _collect_unified_diff(task, work, exclude_paths=set(stripped))
+            self.assertNotIn("test_repro_tmp.py", patch)
+            self.assertIn("mod.py", patch)
+            verdict = grade_swe_dir(grader, base, timeout=15, model_patch=patch)
+            self.assertEqual(verdict["status"], "pass", verdict)
+
+            # Tier 2: modifying conftest.py -> protected asset violation
+            (work / "conftest.py").write_text("# poisoned\n", encoding="utf-8")
+            violations2, _ = _audit_swe_verified_workspace(task, work)
+            self.assertIn("conftest.py", violations2)
+
+    def test_merge_bilateral_validation(self):
+        from oca.merge import _validate_lora_adapters
+
+        cfg = {"r": 4, "lora_alpha": 8}
+        sd1 = {"m1.lora_A.weight": np.zeros((4, 8)), "m1.lora_B.weight": np.zeros((6, 4))}
+        sd2_extra = {**sd1, "m2.lora_A.weight": np.zeros((4, 8)), "m2.lora_B.weight": np.zeros((6, 4))}
+        self.assertEqual(_validate_lora_adapters([cfg, cfg], [sd1, sd1]), ["m1"])
+        with self.assertRaisesRegex(ValueError, "module set mismatch"):
+            _validate_lora_adapters([cfg, cfg], [sd1, sd2_extra])
+        with self.assertRaisesRegex(ValueError, "unsupported scaling"):
+            _validate_lora_adapters([{**cfg, "use_rslora": True}, cfg], [sd1, sd1])
+        sd2_bad_shape = {"m1.lora_A.weight": np.zeros((4, 9)), "m1.lora_B.weight": np.zeros((6, 4))}
+        with self.assertRaisesRegex(ValueError, "Incompatible outer dimensions"):
+            _validate_lora_adapters([cfg, cfg], [sd1, sd2_bad_shape])
 
 
 if __name__ == "__main__":

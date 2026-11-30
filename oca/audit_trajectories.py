@@ -37,14 +37,21 @@ def detect_reasoning_leakage(content: str, completion_tokens: int = 0) -> dict:
 
 
 def audit_trial(rec: dict) -> dict:
-    """Extract behavioral, tool-use, error-recovery, and reasoning-leakage metrics from one trial."""
+    """Extract behavioral, tool-use, observed-error-marker, and explicit-tag leakage metrics from one trial.
+
+    Schema v2 notes:
+    - `CaptureProxy` persists tool observations in trial-level `last_request_messages` (not per-turn
+      `request_messages`). `observed_error_marker` records whether any `role=="tool"` message visible
+      in `last_request_messages` matched `_FAIL_OUTPUT_RE`; this is a descriptive conditional slice
+      (not a causal error-recovery metric, since expected bug-reproduction failures also match).
+    """
     turns = [t for t in (rec.get("turns") or []) if not t.get("aux")]
     tool_counts: Counter[str] = Counter()
     leaked_turns = 0
     think_tag_turns = 0
     cot_preamble_turns = 0
     safe_intercepts = 0
-    had_tool_error = False
+    observed_error_marker = False
 
     for t in turns:
         msg = t.get("message") or {}
@@ -62,16 +69,10 @@ def audit_trial(rec: dict) -> dict:
         for tc in (msg.get("tool_calls") or []):
             fn = ((tc.get("function") or {}).get("name") or "unknown").lower()
             tool_counts[fn] += 1
-        # Check whether prior user/tool feedback contained test/runtime failure
-        req_msgs = (t.get("request_messages") or [])
-        if req_msgs:
-            last_ctx = str(req_msgs[-1].get("content") or "")
-            if _FAIL_OUTPUT_RE.search(last_ctx):
-                had_tool_error = True
 
     for m in (rec.get("last_request_messages") or []):
         if m.get("role") == "tool" and _FAIL_OUTPUT_RE.search(str(m.get("content") or "")):
-            had_tool_error = True
+            observed_error_marker = True
             break
     if not tool_counts and rec.get("tool_calls"):
         for name in rec["tool_calls"]:
@@ -90,24 +91,25 @@ def audit_trial(rec: dict) -> dict:
         "cot_preamble_turns": cot_preamble_turns,
         "had_reasoning_leak": leaked_turns > 0,
         "safe_intercepts": safe_intercepts,
-        "had_tool_error": had_tool_error,
-        "recovered_after_error": bool(had_tool_error and passed),
+        "observed_error_marker": observed_error_marker,
+        "passed_with_observed_error_marker": bool(observed_error_marker and passed),
     }
 
 
 def audit_records(records: list[dict]) -> dict:
     valid = [r for r in records if not r.get("error")]
     if not valid:
-        return {"n_trials": 0}
+        return {"audit_schema_version": 2, "n_trials": 0}
     per = [audit_trial(r) for r in valid]
     n = len(per)
     tot_turns = max(1, sum(x["n_turns"] for x in per))
-    err_trials = [x for x in per if x["had_tool_error"]]
+    err_trials = [x for x in per if x["observed_error_marker"]]
     tool_totals: Counter[str] = Counter()
     for x in per:
         tool_totals.update(x["tool_counts"])
     tot_tools = max(1, sum(tool_totals.values()))
     return {
+        "audit_schema_version": 2,
         "n_trials": n,
         "pass_rate": round(sum(x["passed"] for x in per) / n, 4),
         "mean_turns": round(statistics.mean(x["n_turns"] for x in per), 2),
@@ -118,9 +120,9 @@ def audit_records(records: list[dict]) -> dict:
         "think_tag_turn_rate": round(sum(x["think_tag_turns"] for x in per) / tot_turns, 4),
         "cot_preamble_turn_rate": round(sum(x["cot_preamble_turns"] for x in per) / tot_turns, 4),
         "safe_intercept_total": sum(x["safe_intercepts"] for x in per),
-        "error_encountered_trials": len(err_trials),
-        "error_recovery_rate": (
-            round(sum(x["recovered_after_error"] for x in err_trials) / len(err_trials), 4)
+        "observed_error_marker_trials": len(err_trials),
+        "observed_error_marker_pass_rate": (
+            round(sum(x["passed_with_observed_error_marker"] for x in err_trials) / len(err_trials), 4)
             if err_trials else None
         ),
         "tool_share": {k: round(v / tot_tools, 4) for k, v in tool_totals.most_common()},

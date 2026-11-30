@@ -44,7 +44,7 @@ from .provenance import (
 )
 from .proxy import CaptureProxy
 from .reward import compute_hierarchical_turn_advantages
-from .rollout import rollout_isolation, run_batch, run_trial
+from .rollout import isolation_status, rollout_isolation, run_batch, run_trial
 from .tasks import frozen_training_pool, load
 
 ERR_BINS = (0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 5.0)
@@ -77,36 +77,38 @@ def engine_dir(url: str) -> Path:
     return oca_home() / "engines" / str(port)
 
 
-def ensure_vllm_running(vllm_url: str, cfg: dict, log_path: Path, engine_identity: dict | None = None):
-    marker = engine_dir(vllm_url) / "server.json"
-    expected = fingerprint(engine_identity) if engine_identity is not None else None
-    try:
-        st, models = vllm_http(vllm_url, "/v1/models", timeout=3)
-    except (OSError, ValueError):
-        st, models = 0, {}
-    if st == 200:
-        if cfg["model"]["served_name"] not in {m["id"] for m in models.get("data", [])}:
-            raise RuntimeError(f"Existing vLLM at {vllm_url} is missing the configured base model")
-        if expected is not None:
-            try:
-                running = json.loads(marker.read_text(encoding="utf-8"))
-                os.kill(running["pid"], 0)
-            except (OSError, ValueError, KeyError):
-                running = {}
-            if running.get("fingerprint") != expected:
-                raise RuntimeError(f"Existing vLLM identity at {vllm_url} differs or is unknown. Use a free local port or restart the server with this run.")
-        engine_action(vllm_url, "/wake_up", timeout=30)
-        return
+def build_vllm_serve_spec(
+    vllm_url: str,
+    cfg: dict,
+    *,
+    role: str = "train",
+    enable_sleep_mode: bool | None = None,
+    allow_runtime_lora: bool | None = None,
+    static_loras: dict[str, Path] | None = None,
+    base_env: dict[str, str] | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    """Construct exact vLLM serve command and sanitized environment for train vs eval roles."""
     m = cfg["model"]
     t = cfg["train"]
     r = cfg["rollout"]
+    sleep_on = (role == "train") if enable_sleep_mode is None else bool(enable_sleep_mode)
+    runtime_lora = (role == "train") if allow_runtime_lora is None else bool(allow_runtime_lora)
+    if role == "eval" and sleep_on:
+        raise ValueError("Evaluation engines must never enable vLLM sleep/dev control endpoints")
     max_lora_rank = max(64, int(t.get("max_lora_rank", 64)), int(t["rank"]))
-    env = os.environ.copy()
-    env.update({
-        "VLLM_SERVER_DEV_MODE": "1",
-        "VLLM_ALLOW_RUNTIME_LORA_UPDATING": "True",
-        "VLLM_NO_USAGE_STATS": "1",
-    })
+    static_items = sorted((static_loras or {}).items())
+    max_loras = max(2, len(static_items)) if static_items else 2
+
+    env = dict(os.environ if base_env is None else base_env)
+    # Strip control-plane env vars first so parent shell values never leak into evaluation servers.
+    env.pop("VLLM_SERVER_DEV_MODE", None)
+    env.pop("VLLM_ALLOW_RUNTIME_LORA_UPDATING", None)
+    env["VLLM_NO_USAGE_STATS"] = "1"
+    if sleep_on:
+        env["VLLM_SERVER_DEV_MODE"] = "1"
+    if runtime_lora:
+        env["VLLM_ALLOW_RUNTIME_LORA_UPDATING"] = "True"
+
     model_ref = resolve_model_path(cfg)
     cmd = [
         "vllm", "serve", model_ref,
@@ -117,13 +119,62 @@ def ensure_vllm_running(vllm_url: str, cfg: dict, log_path: Path, engine_identit
         "--gpu-memory-utilization", str(t["vllm_gpu_memory_utilization"]),
         "--max-num-seqs", str(int(t.get("vllm_max_num_seqs", 64))),
         "--max-num-batched-tokens", str(int(t.get("vllm_max_num_batched_tokens", 16384))),
-        "--enable-sleep-mode",
         "--enable-auto-tool-choice", "--tool-call-parser", m.get("tool_call_parser", "qwen3_coder"),
-        "--enable-lora", "--max-lora-rank", str(max_lora_rank), "--max-loras", "2",
         "--logprobs-mode", "processed_logprobs", "--enable-prefix-caching",
     ]
+    if sleep_on:
+        cmd.append("--enable-sleep-mode")
+    if runtime_lora or static_items:
+        cmd += ["--enable-lora", "--max-lora-rank", str(max_lora_rank), "--max-loras", str(max_loras)]
+    if static_items:
+        cmd += ["--lora-modules", *(f"{alias}={Path(path).resolve()}" for alias, path in static_items)]
     if not is_local_model_dir(model_ref) and model_revision(cfg):
         cmd += ["--revision", model_revision(cfg)]
+    return cmd, env
+
+
+def ensure_vllm_running(
+    vllm_url: str,
+    cfg: dict,
+    log_path: Path,
+    engine_identity: dict | None = None,
+    *,
+    role: str = "train",
+    enable_sleep_mode: bool | None = None,
+    allow_runtime_lora: bool | None = None,
+    static_loras: dict[str, Path] | None = None,
+):
+    marker = engine_dir(vllm_url) / "server.json"
+    expected = fingerprint(engine_identity) if engine_identity is not None else None
+    sleep_on = (role == "train") if enable_sleep_mode is None else bool(enable_sleep_mode)
+    if role == "eval" and sleep_on:
+        raise ValueError("Evaluation engines must never enable vLLM sleep/dev control endpoints")
+    try:
+        st, models = vllm_http(vllm_url, "/v1/models", timeout=3)
+    except (OSError, ValueError):
+        st, models = 0, {}
+    if st == 200:
+        advertised = {m["id"] for m in models.get("data", [])}
+        if cfg["model"]["served_name"] not in advertised:
+            raise RuntimeError(f"Existing vLLM at {vllm_url} is missing the configured base model")
+        missing_static = [alias for alias in (static_loras or {}) if alias not in advertised]
+        if missing_static:
+            raise RuntimeError(f"Existing vLLM at {vllm_url} is missing static LoRA aliases: {missing_static}")
+        if expected is not None:
+            try:
+                running = json.loads(marker.read_text(encoding="utf-8"))
+                os.kill(running["pid"], 0)
+            except (OSError, ValueError, KeyError):
+                running = {}
+            if running.get("fingerprint") != expected:
+                raise RuntimeError(f"Existing vLLM identity at {vllm_url} differs or is unknown. Use a free local port or restart the server with this run.")
+        if sleep_on:
+            engine_action(vllm_url, "/wake_up", timeout=30)
+        return
+    cmd, env = build_vllm_serve_spec(
+        vllm_url, cfg, role=role, enable_sleep_mode=sleep_on,
+        allow_runtime_lora=allow_runtime_lora, static_loras=static_loras,
+    )
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("ab") as lf:
         proc = subprocess.Popen(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
@@ -241,6 +292,7 @@ def pack_trajectory_segments(
     aligned 1-to-1 with `target_ids` for turn-level credit assignment.
     """
     valid_turns = []
+    over_training_context_turns = 0
     for idx, turn in enumerate(turns):
         if turn.get("aux") or not turn.get("capture_ok"):
             continue
@@ -250,6 +302,7 @@ def pack_trajectory_segments(
         if not p_ids or not c_ids or len(c_ids) != len(lps):
             continue
         if len(p_ids) + len(c_ids) > max_seq:
+            over_training_context_turns += 1
             continue
         c_idx = turn.get("call_index", idx)
         t_adv = float(turn_advs[c_idx]) if (turn_advs is not None and c_idx in turn_advs) else float(adv)
@@ -257,7 +310,6 @@ def pack_trajectory_segments(
 
     segments: list[dict] = []
     rewrite_splits = 0
-    length_splits = 0
 
     def _new_seg(p_ids, c_ids, lps, t_adv):
         begin = len(p_ids)
@@ -287,10 +339,6 @@ def pack_trajectory_segments(
             rewrite_splits += 1
             segments.append(cur)
             cur = _new_seg(p_ids, c_ids, lps, t_adv)
-        elif len(p_ids) + len(c_ids) > max_seq:
-            length_splits += 1
-            segments.append(cur)
-            cur = _new_seg(p_ids, c_ids, lps, t_adv)
         else:
             cur["input_ids"].extend(p_ids[len(prev_ids):])
             begin = len(cur["input_ids"])
@@ -308,9 +356,9 @@ def pack_trajectory_segments(
     stats = {
         "raw_turns": len(valid_turns),
         "dropped_policy_turns": sum(1 for turn in turns if not turn.get("aux")) - len(valid_turns),
+        "over_training_context_turns": over_training_context_turns,
         "segments": len(segments),
         "rewrite_splits": rewrite_splits,
-        "length_splits": length_splits,
         "total_tokens": sum(len(s["target_ids"]) for s in segments),
     }
     return segments, stats
@@ -434,9 +482,42 @@ def _compute_target_logprobs_nograd(model, ids, pos_tensor, tgt_tensor, temp: fl
         return -F.cross_entropy(logits / temp, tgt_tensor, reduction="none")
 
 
+def gspo_engine_gate_ok(segments: list[dict], tcfg: dict) -> tuple[bool, float, int]:
+    """Trajectory-level engine-alignment quality gate (never diluted by 1/N mean).
+
+    Rejects a trajectory if any target token has non-finite logprobs or if the fraction of tokens
+    exceeding `gspo_max_token_err` (default 5.0 nats) exceeds `gspo_max_err_frac` (default 0.0).
+    Returns (ok, max_abs_err, n_bad_tokens).
+    """
+    max_tok_err = float(tcfg.get("gspo_max_token_err", 5.0))
+    max_err_frac = float(tcfg.get("gspo_max_err_frac", 0.0))
+    n = 0
+    bad = 0
+    max_err = 0.0
+    for seg in segments:
+        for old, engine in zip(seg["hf_old_lp"], seg["old_logps"], strict=True):
+            n += 1
+            if not (math.isfinite(old) and math.isfinite(engine)):
+                return False, float("inf"), max(1, bad + 1)
+            err = abs(old - engine)
+            if err > max_err:
+                max_err = err
+            if err > max_tok_err:
+                bad += 1
+    if n == 0:
+        return False, float("inf"), 0
+    return (bad / n) <= max_err_frac, max_err, bad
+
+
 def gspo_trajectory_state(segments: list[dict], current_logps: list[list[float]], tcfg: dict) -> tuple[float, bool, bool]:
     """One geometric-mean ratio and clip decision for all targets in a trajectory."""
     n = sum(len(seg["target_ids"]) for seg in segments)
+    if n == 0:
+        return 0.0, False, False
+    for seg, current in zip(segments, current_logps, strict=True):
+        if any(not math.isfinite(x) for x in current):
+            return 0.0, False, False
+    gate_ok, _, _ = gspo_engine_gate_ok(segments, tcfg)
     policy_delta = math.fsum(cur - old for seg, current in zip(segments, current_logps, strict=True)
                             for cur, old in zip(current, seg["hf_old_lp"], strict=True)) / n
     engine_delta = math.fsum(old - engine for seg in segments
@@ -444,11 +525,60 @@ def gspo_trajectory_state(segments: list[dict], current_logps: list[list[float]]
     ratio = math.exp(max(-10.0, min(10.0, policy_delta)))
     low, high = 1.0 - tcfg.get("gspo_clip_low", 0.003), 1.0 + tcfg.get("gspo_clip_high", 0.004)
     adv = segments[0]["adv"]
-    active = -10.0 <= policy_delta <= 10.0 and (adv * ratio <= adv * max(low, min(high, ratio)))
+    active = gate_ok and (-10.0 <= policy_delta <= 10.0) and (adv * ratio <= adv * max(low, min(high, ratio)))
     cap = tcfg.get("tis_cap", 2.0)
     engine_ratio = math.exp(max(-10.0, min(10.0, engine_delta)))
-    weight = min(cap, engine_ratio) if abs(engine_delta) <= 5.0 else 0.0
+    weight = min(cap, engine_ratio) if gate_ok and abs(engine_delta) <= 5.0 else 0.0
     return weight * ratio, active, engine_ratio > cap
+
+
+def filter_gspo_groups_after_engine_gate(
+    grouped_trajs: list[tuple[str, list[tuple[dict, list[dict]]]]],
+    tcfg: dict,
+    adv_kwargs: dict,
+    *,
+    reject_incomplete_group: bool = True,
+) -> tuple[list[list[dict]], dict]:
+    """Stage-2 GSPO gate run AFTER `hf_old_lp` is computed, preserving group eligibility & zero-mean centering.
+
+    `grouped_trajs` is a list of `(task_id, [(rec, segs), ...])` for admitted groups.
+    When any trajectory fails `gspo_engine_gate_ok`:
+    - `reject_incomplete_group=True` (default): reject the entire group to preserve fixed group size & zero-mean.
+    - `reject_incomplete_group=False`: drop the bad trajectory, re-run `compute_group_advantages` on the
+      surviving members (re-checking binary correctness diversity & re-centering advantages), and drop
+      the group if it collapses to all-pass/all-fail or <2 trajectories.
+    """
+    kept_trajs: list[list[dict]] = []
+    stats = {"engine_rejected_trajectories": 0, "engine_rejected_groups": 0, "recentered_groups": 0}
+    for _tid, members in grouped_trajs:
+        surviving: list[tuple[dict, list[dict]]] = []
+        had_bad = False
+        for rec, segs in members:
+            ok, _, _ = gspo_engine_gate_ok(segs, tcfg)
+            if ok:
+                surviving.append((rec, segs))
+            else:
+                had_bad = True
+                stats["engine_rejected_trajectories"] += 1
+        if not had_bad:
+            for _rec, segs in surviving:
+                kept_trajs.append(segs)
+            continue
+        if reject_incomplete_group:
+            stats["engine_rejected_groups"] += 1
+            continue
+        recomputed = compute_group_advantages([r for r, _ in surviving], **adv_kwargs)
+        if recomputed is None:
+            stats["engine_rejected_groups"] += 1
+            continue
+        stats["recentered_groups"] += 1
+        adv_by_id = {id(r): float(a) for r, a, _ in recomputed}
+        for rec, segs in surviving:
+            new_adv = adv_by_id[id(rec)]
+            for s in segs:
+                s["adv"] = new_adv
+            kept_trajs.append(segs)
+    return kept_trajs, stats
 
 
 def _segment_logprobs(model, seg, temp, chunk_size):
@@ -576,6 +706,24 @@ def _chunked_sft_segment_backward(model, seg: dict, denom: float, chunk_size: in
     return loss_acc
 
 
+def _record_is_complete_for_training(rec: dict, max_seq: int) -> tuple[bool, int]:
+    """Stage-1 trainability check: verify every non-aux turn is captured and <= max_seq."""
+    over_ctx = 0
+    policy_turns = 0
+    for turn in rec.get("turns") or []:
+        if turn.get("aux"):
+            continue
+        policy_turns += 1
+        p_ids = turn.get("prompt_token_ids") or []
+        c_ids = turn.get("completion_token_ids") or []
+        lps = turn.get("per_token_logps") or []
+        if not turn.get("capture_ok") or not p_ids or not c_ids or len(c_ids) != len(lps):
+            return False, over_ctx
+        if len(p_ids) + len(c_ids) > max_seq:
+            over_ctx += 1
+    return (policy_turns > 0 and over_ctx == 0), over_ctx
+
+
 async def collect_groups_early_cutoff(
     tasks_batch: list,
     target_groups: int,
@@ -583,6 +731,11 @@ async def collect_groups_early_cutoff(
     trial_runner,
     adv_kwargs: dict,
     early_cutoff: bool = True,
+    *,
+    max_seq: int | None = None,
+    require_complete_turns: bool = False,
+    reject_incomplete_group: bool = True,
+    diagnostics: dict | None = None,
 ) -> tuple[list[tuple[str, list]], list[dict], int, int]:
     """Run all `tasks_batch` groups concurrently (each task executes all G rollouts together).
 
@@ -600,6 +753,10 @@ async def collect_groups_early_cutoff(
     all_records: list[dict] = []
     zero_var = 0
     cancelled = 0
+    diag = diagnostics if diagnostics is not None else {}
+    for k in ("zero_var_all_pass", "zero_var_all_fail", "capture_invalid_groups",
+              "over_ctx_trajectories", "incomplete_gspo_groups"):
+        diag.setdefault(k, 0)
 
     try:
         while pending:
@@ -614,8 +771,39 @@ async def collect_groups_early_cutoff(
                     continue
                 all_records.extend(recs)
                 valid_recs = [r for r in recs if r.get("reward") is not None and r.get("capture_ok")]
+                if max_seq is not None:
+                    trainable_recs = []
+                    had_incomplete = False
+                    for r in valid_recs:
+                        ok_t, over_t = _record_is_complete_for_training(r, max_seq)
+                        if over_t > 0:
+                            diag["over_ctx_trajectories"] += 1
+                        if ok_t or not require_complete_turns:
+                            trainable_recs.append(r)
+                        else:
+                            had_incomplete = True
+                    if require_complete_turns and had_incomplete and reject_incomplete_group:
+                        diag["incomplete_gspo_groups"] += 1
+                        zero_var += 1
+                        continue
+                    valid_recs = trainable_recs
+
+                if len(valid_recs) < 2:
+                    diag["capture_invalid_groups"] += 1
+                    zero_var += 1
+                    continue
+                corrects = [
+                    int((r.get("grade") or {}).get("status") == "pass" and not r.get("hack_flags"))
+                    for r in valid_recs
+                ]
                 adv_triples = compute_group_advantages(valid_recs, **adv_kwargs)
                 if adv_triples is None:
+                    if all(c == 1 for c in corrects):
+                        diag["zero_var_all_pass"] += 1
+                    elif all(c == 0 for c in corrects):
+                        diag["zero_var_all_fail"] += 1
+                    else:
+                        diag["capture_invalid_groups"] += 1
                     zero_var += 1
                 else:
                     admitted.append((tid, adv_triples))
@@ -910,10 +1098,14 @@ def run_train(args, cfg: dict):
     lora_targets = _resolve_lora_targets(tcfg, use_deltanet)
 
     cfg = {**cfg, "train": tcfg}
+    iso = isolation_status(cfg)
     runtime = runtime_identity(cfg, ["opencode", "pi"] if args.harness == "joint" else [args.harness])
-    engine = engine_identity(cfg, model_identity(cfg), runtime)
+    engine = engine_identity(cfg, model_identity(cfg), runtime, role="train", enable_sleep_mode=True, lora_mode="runtime")
     manifest = {
-        "schema": 1, "config": cfg, "runtime": runtime, "engine": engine, "tasks": task_identities(pool),
+        "schema": 2, "config": cfg, "runtime": runtime, "engine": engine, "tasks": task_identities(pool),
+        "isolation": iso,
+        "context_budgets": {"rollout_max_context_tokens": cfg["rollout"]["max_context_tokens"],
+                            "train_max_train_tokens": max_seq},
         "harness": args.harness, "rollout_seed": args.seed, "lora_init_seed": lora_init_seed,
         "dynamic_sampling": args.dynamic_sampling, "curriculum": args.curriculum, "concurrency": args.concurrency,
         "warm_start_sha256": adapter_fingerprint(args.init_lora) if args.init_lora else None,
@@ -1019,6 +1211,7 @@ def run_train(args, cfg: dict):
         all_records = []
         zero_var = 0
         stragglers_cancelled = 0
+        group_diag: dict[str, int] = {}
 
         cursor_pool = list(pool)
         if not args.curriculum:
@@ -1039,6 +1232,7 @@ def run_train(args, cfg: dict):
             "credit_mode": credit_mode,
             "turn_credit_weight": turn_credit_weight,
         }
+        gspo_reject_incomplete = bool(tcfg.get("gspo_reject_incomplete_group", True))
 
         for rnd in range(max_rounds):
             need_groups = B - len(admitted_groups)
@@ -1060,7 +1254,7 @@ def run_train(args, cfg: dict):
                     try:
                         return await run_trial(
                             proxy, task, served_model, seed, tid,
-                            out_dir=step_dir, cfg=cfg, harness_name=h_name,
+                            out_dir=step_dir, cfg=cfg, harness_name=h_name, run_concurrency=args.concurrency,
                         )
                     except asyncio.CancelledError:
                         raise
@@ -1072,6 +1266,10 @@ def run_train(args, cfg: dict):
             rnd_adm, rnd_recs, rnd_zv, rnd_canc = await collect_groups_early_cutoff(
                 chosen, need_groups, G, _runner, adv_kwargs,
                 early_cutoff=early_cutoff and args.dynamic_sampling,
+                max_seq=max_seq,
+                require_complete_turns=(loss_mode == "gspo"),
+                reject_incomplete_group=gspo_reject_incomplete,
+                diagnostics=group_diag,
             )
             admitted_groups.extend(rnd_adm)
             all_records.extend(rnd_recs)
@@ -1082,14 +1280,16 @@ def run_train(args, cfg: dict):
                 break
 
         await proxy.close()
-        return admitted_groups, all_records, zero_var, stragglers_cancelled, sorted(used_tasks)
+        return admitted_groups, all_records, zero_var, stragglers_cancelled, sorted(used_tasks), group_diag
 
     for step in range(start_step, steps + 1):
         step_t0 = time.time()
         served_model = active_alias or cfg["model"]["served_name"]
 
         t_roll0 = time.time()
-        admitted_groups, all_recs, zero_var, stragglers_cancelled, candidate_ids = asyncio.run(collect_step_groups(step, served_model))
+        admitted_groups, all_recs, zero_var, stragglers_cancelled, candidate_ids, group_diag = asyncio.run(
+            collect_step_groups(step, served_model)
+        )
         rollout_s = time.time() - t_roll0
         vram_rollout_mib = vram_used_mib()
 
@@ -1122,20 +1322,20 @@ def run_train(args, cfg: dict):
         # Pack trajectories into prefix-merged causal segments
         segments = []
         trajectories = []
+        grouped_trajs: list[tuple[str, list[tuple[dict, list[dict]]]]] = []
         raw_turns_total = 0
         rewrite_splits_total = 0
+        over_training_context_turns = 0
         n_trajs = 0
-        incomplete_gspo_trajectories = 0
-        for _, adv_triples in admitted_groups:
+        for g_tid, adv_triples in admitted_groups:
+            g_members: list[tuple[dict, list[dict]]] = []
             for rec, adv, turn_map in adv_triples:
                 if abs(adv) < 1e-8 and turn_map is None:
                     continue
                 segs, st = pack_trajectory_segments(
                     rec["turns"], float(adv), max_seq=max_seq, enable_merge=prefix_merge, turn_advs=turn_map,
                 )
-                if loss_mode == "gspo" and st["dropped_policy_turns"]:
-                    incomplete_gspo_trajectories += 1
-                    continue
+                over_training_context_turns += st["over_training_context_turns"]
                 if not segs:
                     continue
                 n_trajs += 1
@@ -1146,6 +1346,9 @@ def run_train(args, cfg: dict):
                     s["traj_tokens"] = traj_toks
                     segments.append(s)
                 trajectories.append(segs)
+                g_members.append((rec, segs))
+            if g_members:
+                grouped_trajs.append((g_tid, g_members))
 
         total_tokens = sum(len(s["target_ids"]) for s in segments)
         errs = []
@@ -1155,48 +1358,70 @@ def run_train(args, cfg: dict):
         total_loss_val = 0.0
         grad_norms = []
         mb_executed = 0
+        gspo_gate_stats = {"engine_rejected_trajectories": 0, "engine_rejected_groups": 0, "recentered_groups": 0}
 
         if segments and total_tokens > 0:
-            units = trajectories if norm_mode == "trajectory" else [[seg] for seg in segments]
-            effective_mb = min(minibatches, len(units))
-            rng.shuffle(units)
-            chunks = [units[i::effective_mb] for i in range(effective_mb)]
             chunk_size = int(tcfg.get("lm_head_chunk_size", 512))
-            old_chunks = chunks if loss_mode == "gspo" else chunks[1:]
-            for chunk in old_chunks:
-                for unit in chunk:
-                    for seg in unit:
-                        seg["hf_old_lp"] = _segment_logprobs(model, seg, temp, chunk_size)
+            if loss_mode == "gspo":
+                # Stage-2 GSPO gate: compute HF old logprobs first, then filter mismatched groups before minibatching.
+                for _, members in grouped_trajs:
+                    for _, segs in members:
+                        for seg in segs:
+                            seg["hf_old_lp"] = _segment_logprobs(model, seg, temp, chunk_size)
+                step_adv_kwargs = {
+                    "adv_mode": adv_mode,
+                    "filter_same_correctness": filter_same_correctness,
+                    "dynamic_sampling": args.dynamic_sampling,
+                    "credit_mode": credit_mode,
+                    "turn_credit_weight": turn_credit_weight,
+                }
+                trajectories, gspo_gate_stats = filter_gspo_groups_after_engine_gate(
+                    grouped_trajs, tcfg, step_adv_kwargs,
+                    reject_incomplete_group=bool(tcfg.get("gspo_reject_incomplete_group", True)),
+                )
+                segments = [s for traj in trajectories for s in traj]
+                total_tokens = sum(len(s["target_ids"]) for s in segments)
 
-            for idx, chunk in enumerate(chunks):
-                opt.zero_grad(set_to_none=True)
-                mb_tokens = sum(len(seg["target_ids"]) for unit in chunk for seg in unit)
-                mb_loss_acc = 0.0
+            if segments and total_tokens > 0:
+                units = trajectories if norm_mode == "trajectory" else [[seg] for seg in segments]
+                effective_mb = min(minibatches, len(units))
+                rng.shuffle(units)
+                chunks = [units[i::effective_mb] for i in range(effective_mb)]
+                if loss_mode != "gspo":
+                    for chunk in chunks[1:]:
+                        for unit in chunk:
+                            for seg in unit:
+                                seg["hf_old_lp"] = _segment_logprobs(model, seg, temp, chunk_size)
 
-                for unit in chunk:
-                    state = None
-                    if loss_mode == "gspo":
-                        current = [(_segment_logprobs(model, seg, temp, chunk_size) if idx else seg["hf_old_lp"])
-                                   for seg in unit]
-                        state = gspo_trajectory_state(unit, current, tcfg)
-                    denom = float(unit[0]["traj_tokens"] * len(chunk) if norm_mode == "trajectory" else mb_tokens)
-                    for seg in unit:
-                        l_val, seg_errs, seg_ent, seg_tis, seg_ppo = _chunked_segment_loss_backward(
-                            model, seg, temp, denom, loss_mode, tcfg, chunk_size, gspo_state=state,
-                        )
-                        mb_loss_acc += l_val
-                        errs.extend(seg_errs)
-                        entropies.append(seg_ent)
-                        tis_clipped += seg_tis
-                        ppo_clipped += seg_ppo
+                for idx, chunk in enumerate(chunks):
+                    opt.zero_grad(set_to_none=True)
+                    mb_tokens = sum(len(seg["target_ids"]) for unit in chunk for seg in unit)
+                    mb_loss_acc = 0.0
 
-                gn = float(torch.nn.utils.clip_grad_norm_(trainable, tcfg["max_grad_norm"]).item())
-                if math.isfinite(gn) and gn > 0:
-                    opt.step()
-                    mb_executed += 1
-                    grad_norms.append(gn)
-                total_loss_val += mb_loss_acc
-                opt.zero_grad(set_to_none=True)
+                    for unit in chunk:
+                        state = None
+                        if loss_mode == "gspo":
+                            current = [(_segment_logprobs(model, seg, temp, chunk_size) if idx else seg["hf_old_lp"])
+                                       for seg in unit]
+                            state = gspo_trajectory_state(unit, current, tcfg)
+                        denom = float(unit[0]["traj_tokens"] * len(chunk) if norm_mode == "trajectory" else mb_tokens)
+                        for seg in unit:
+                            l_val, seg_errs, seg_ent, seg_tis, seg_ppo = _chunked_segment_loss_backward(
+                                model, seg, temp, denom, loss_mode, tcfg, chunk_size, gspo_state=state,
+                            )
+                            mb_loss_acc += l_val
+                            errs.extend(seg_errs)
+                            entropies.append(seg_ent)
+                            tis_clipped += seg_tis
+                            ppo_clipped += seg_ppo
+
+                    gn = float(torch.nn.utils.clip_grad_norm_(trainable, tcfg["max_grad_norm"]).item())
+                    if math.isfinite(gn) and gn > 0:
+                        opt.step()
+                        mb_executed += 1
+                        grad_norms.append(gn)
+                    total_loss_val += mb_loss_acc
+                    opt.zero_grad(set_to_none=True)
 
         grad_norm = statistics.mean(grad_norms) if grad_norms else 0.0
         torch.cuda.synchronize()
@@ -1261,6 +1486,7 @@ def run_train(args, cfg: dict):
             "n_trials": len(valid_all),
             "admitted_groups": len(admitted_groups),
             "zero_var_groups_dropped": zero_var,
+            "group_rejection_breakdown": group_diag,
             "stragglers_cancelled": stragglers_cancelled,
             "task_selection": selection,
             "pass_rate": round(pass_rate, 4),
@@ -1272,9 +1498,10 @@ def run_train(args, cfg: dict):
             "raw_policy_turns": raw_turns_total,
             "packed_segments": len(segments),
             "prefix_rewrite_splits": rewrite_splits_total,
+            "over_training_context_turns": over_training_context_turns,
             "prefix_compression_ratio": round(raw_turns_total / len(segments), 2) if segments else 1.0,
             "trained_tokens": total_tokens,
-            "incomplete_gspo_trajectories": incomplete_gspo_trajectories,
+            "gspo_engine_gate": gspo_gate_stats,
             "minibatches_executed": mb_executed,
             "loss": round(total_loss_val / max(1, mb_executed), 6),
             "grad_norm": round(grad_norm, 4),

@@ -1,10 +1,6 @@
-# veRL Async Multi-Turn AgentLoop Configuration for OpenCode / Pi Coding Harnesses
-# Mount via:
-#   python3 -m verl.trainer.main_ppo \
-#     actor_rollout_ref.rollout.name=vllm \
-#     actor_rollout_ref.rollout.mode=async \
-#     actor_rollout_ref.rollout.multi_turn.enable=true \
-#     actor_rollout_ref.rollout.agent.agent_loop_config_path=oca/verl_bridge/harness_grpo.yaml
+# EXPERIMENTAL / PROTOTYPE veRL AgentLoop Config Example (NOT end-to-end verified on a live veRL cluster).
+# `HarnessAgentLoop.run()` does not yet wire `self.config` / `self.server_manager` for upstream veRL.
+# Reference only — keep standalone `oca/train.py` as the verified V5 training entrypoint.
 
 - name: opencode_harness_loop
   _target_: oca.verl_bridge.harness_agent_loop.HarnessAgentLoop

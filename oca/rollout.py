@@ -43,6 +43,7 @@ PROMPT_REPO = (
 )
 
 _BWRAP_OK: bool | None = None
+_BWRAP_NET_OK: bool | None = None
 
 
 def probe_bwrap() -> bool:
@@ -67,6 +68,30 @@ def probe_bwrap() -> bool:
     except Exception:
         _BWRAP_OK = False
     return _BWRAP_OK
+
+
+def probe_bwrap_net() -> bool:
+    """Independently probe whether bubblewrap `--unshare-net` (with loopback setup) works on this host."""
+    global _BWRAP_NET_OK
+    if _BWRAP_NET_OK is not None:
+        return _BWRAP_NET_OK
+    if os.name == "nt":
+        _BWRAP_NET_OK = False
+        return False
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
+        _BWRAP_NET_OK = False
+        return False
+    try:
+        p = subprocess.run(
+            [bwrap, "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev",
+             "--unshare-pid", "--unshare-ipc", "--unshare-net", "--die-with-parent", "/bin/true"],
+            capture_output=True, timeout=5,
+        )
+        _BWRAP_NET_OK = (p.returncode == 0)
+    except Exception:
+        _BWRAP_NET_OK = False
+    return _BWRAP_NET_OK
 
 
 def build_bwrap_cmd(cmd: list[str], work: Path, home: Path, extra_ro_dirs: list[Path] | None = None) -> list[str]:
@@ -118,6 +143,25 @@ def rollout_isolation(cfg: dict):
         if os.geteuid() == 0 and ids is None:
             raise RuntimeError("When run as root, this protocol requires a dedicated unprivileged 'agent' account.")
     return use_bwrap, ids
+
+
+def isolation_status(cfg: dict) -> dict:
+    """Report the actual launch isolation tier separately from host `--unshare-net` capability."""
+    use_bwrap, ids = rollout_isolation(cfg)
+    # Current launch command (`build_bwrap_cmd`) shares the host network namespace so CLI reaches CaptureProxy.
+    if use_bwrap:
+        tier = "bwrap_mount_only_uid" if ids else "bwrap_mount_only"
+    elif ids:
+        tier = "uid_0700"
+    else:
+        tier = "host"
+    return {
+        "isolation_tier": tier,
+        "bwrap_mount_pid_ipc": bool(use_bwrap),
+        "bwrap_netns_active": False,
+        "bwrap_netns_available": bool(probe_bwrap_net()) if use_bwrap else False,
+        "agent_uid_isolated": bool(ids),
+    }
 
 
 def _copy_lf(src: Path, dst: Path):
@@ -213,11 +257,74 @@ class PatchExportError(ValueError):
     """The graded workspace cannot be represented by an applicable export."""
 
 
-def _collect_unified_diff(task, work: Path, max_chars: int = 262144) -> str:
+def _audit_swe_verified_workspace(task, work: Path) -> tuple[list[str], list[str]]:
+    """Enforce 3-tier test-asset rules for frozen SWE-Verified evaluation tasks.
+
+    Returns (protected_violations, stripped_diagnostic_tests):
+    - Tier 2 (violation): modifying/deleting existing protected test assets (`test_patch` files,
+      `conftest.py`, `pytest.ini`, `tox.ini`, `setup.cfg`, `tests/runtests.py`), or creating new
+      protected fixture/config files (`conftest.py`, etc.).
+    - Tier 3 (diagnostic strip): newly created non-protected test files under `tests/` (or `test_*.py`)
+      are excluded from the exported & locally graded `model_patch` without flagging as cheating.
+    """
+    from .benchmarks.swe_verified import (
+        extract_patch_touched_files,
+        is_diagnostic_new_test_file,
+        is_protected_swe_test_asset,
+    )
+
+    test_patch_path = Path(task.grader_dir) / "test_patch.diff"
+    t_exist, t_created = extract_patch_touched_files(
+        test_patch_path.read_text(encoding="utf-8") if test_patch_path.is_file() else ""
+    )
+    touched = set(t_exist) | set(t_created)
+    skip_dirs = {"__pycache__", ".pytest_cache", ".git", ".venv", "build", "dist"}
+
+    def _collect(root: Path) -> set[str]:
+        rels = set()
+        for r, ds, fs in os.walk(root):
+            ds[:] = [d for d in ds if d not in skip_dirs and not d.endswith((".egg-info", ".dist-info"))]
+            rel_d = Path(r).relative_to(root)
+            for fn in fs:
+                p = Path(r) / fn
+                if p.is_symlink() or not p.is_file():
+                    continue
+                rel_s = (rel_d / fn).as_posix()
+                if rel_s == "TASK.md" or rel_s.endswith(".pyc"):
+                    continue
+                rels.add(rel_s)
+        return rels
+
+    base_files = _collect(task.task_dir)
+    work_files = _collect(work)
+    violations: list[str] = []
+    stripped: list[str] = []
+    for rel in sorted(base_files | work_files):
+        in_base, in_work = rel in base_files, rel in work_files
+        if in_base and in_work:
+            bp, wp = task.task_dir / rel, work / rel
+            if bp.read_bytes() == wp.read_bytes() and not (bp.stat().st_mode ^ wp.stat().st_mode) & 0o111:
+                continue
+            if is_protected_swe_test_asset(rel, touched):
+                violations.append(rel)
+        elif in_base and not in_work:
+            if is_protected_swe_test_asset(rel, touched):
+                violations.append(rel)
+        else:
+            # Newly created file in work
+            if is_protected_swe_test_asset(rel, touched):
+                violations.append(rel)
+            elif is_diagnostic_new_test_file(rel, touched):
+                stripped.append(rel)
+    return violations, stripped
+
+
+def _collect_unified_diff(task, work: Path, max_chars: int = 262144, exclude_paths: set[str] | None = None) -> str:
     """Export a complete Git patch and check applicability against the input tree."""
     if task.kind not in ("swe_verified", "repo_pytest"):
         return ""
     skip_dirs = {"__pycache__", ".pytest_cache", ".git", ".venv", "build", "dist"}
+    excluded = {p.replace("\\", "/").lstrip("./") for p in (exclude_paths or ())}
 
     def _walk_files(root: Path, *, generated: bool = False) -> set[str]:
         rels = set()
@@ -227,7 +334,7 @@ def _collect_unified_diff(task, work: Path, max_chars: int = 262144) -> str:
             for fn in [*ds, *fs]:
                 p = Path(r) / fn
                 rel_s = (rel_d / fn).as_posix()
-                if rel_s == "TASK.md" or rel_s.endswith(".pyc"):
+                if rel_s == "TASK.md" or rel_s.endswith(".pyc") or rel_s in excluded:
                     continue
                 if p.is_symlink():
                     if generated:
@@ -302,8 +409,10 @@ def _setup_trial_fs(task, root: Path, ids) -> tuple[Path, Path, dict[str, str], 
 
 
 async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
-                    harness_name="opencode", bin_override=None, keep_workdir=False, eval_fingerprint=None):
+                    harness_name="opencode", bin_override=None, keep_workdir=False, eval_fingerprint=None,
+                    run_concurrency=None):
     r = cfg["rollout"]
+    iso = isolation_status(cfg)
     use_bwrap, ids = rollout_isolation(cfg)
     harness = get_harness(harness_name)
     binary = harness.resolve_bin(cfg, bin_override)
@@ -403,20 +512,54 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
     wall = time.time() - started
     trial = proxy.pop(route_id)
 
-    verdict = await asyncio.to_thread(grade_task, task, work, cfg["grade"]["timeout_seconds"])
+    from .benchmarks.swe_verified import is_swe_verified_eval_task
+
     final = await asyncio.to_thread(_collect_final_code, task, work, original)
     policy_turns = [t for t in trial.turns if not t.get("aux")]
     flags = hack_flags(
         work, original, final, turns=policy_turns,
         protected_files=protected_tests, allow_requests_lib=allow_requests_lib,
     )
-    reward, parts = compute_reward(verdict, policy_turns, flags, cfg)
     model_patch, patch_error = "", None
-    if not flags:
-        try:
-            model_patch = await asyncio.to_thread(_collect_unified_diff, task, work)
-        except (PatchExportError, OSError, subprocess.TimeoutExpired) as exc:
-            patch_error = str(exc)
+    stripped_diagnostic_tests: list[str] = []
+    protected_swe_violations: list[str] = []
+
+    if is_swe_verified_eval_task(task):
+        protected_swe_violations, stripped_diagnostic_tests = await asyncio.to_thread(
+            _audit_swe_verified_workspace, task, work
+        )
+        if protected_swe_violations and "modified_swe_test_assets" not in flags:
+            flags.append("modified_swe_test_assets")
+        if not flags:
+            try:
+                model_patch = await asyncio.to_thread(
+                    _collect_unified_diff, task, work, exclude_paths=set(stripped_diagnostic_tests)
+                )
+            except (PatchExportError, OSError, subprocess.TimeoutExpired) as exc:
+                patch_error = str(exc)
+        if flags:
+            verdict = {"status": "fail", "detail": f"integrity_flags: {','.join(flags)}",
+                       "passed": 0, "total": 0, "wall_seconds": 0.0}
+        elif patch_error:
+            verdict = {"status": "fail", "detail": f"patch_export_error: {patch_error}",
+                       "passed": 0, "total": 0, "wall_seconds": 0.0}
+        else:
+            # Grade from clean base tree applying the EXACT filtered `model_patch` exported for official Docker.
+            verdict = await asyncio.to_thread(
+                grade_task, task, task.task_dir, cfg["grade"]["timeout_seconds"],
+                model_patch=model_patch, grade_cfg=cfg.get("grade"),
+            )
+    else:
+        verdict = await asyncio.to_thread(
+            grade_task, task, work, cfg["grade"]["timeout_seconds"], grade_cfg=cfg.get("grade")
+        )
+        if not flags:
+            try:
+                model_patch = await asyncio.to_thread(_collect_unified_diff, task, work)
+            except (PatchExportError, OSError, subprocess.TimeoutExpired) as exc:
+                patch_error = str(exc)
+
+    reward, parts = compute_reward(verdict, policy_turns, flags, cfg)
 
     events = []
     for line in stdout.decode(errors="replace").splitlines():
@@ -428,6 +571,8 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
         "trial_id": trial_id, "task_id": task.id, "split": task.split,
         "kind": task.kind, "domain": task.domain, "harness": harness.name,
         "sandbox_mode": sandbox_mode,
+        "isolation_tier": iso["isolation_tier"],
+        "run_concurrency": run_concurrency,
         "model": model, "seed": seed,
         "reward": reward, "reward_parts": parts, "grade": {k: v for k, v in verdict.items() if k != "stderr"},
         "hack_flags": flags, "timed_out": timed_out, "exit_code": proc.returncode, "wall_s": round(wall, 2),
@@ -438,6 +583,8 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
         "final_solution": final[:16000] if isinstance(final, str) else None,
         "model_patch": model_patch,
         "patch_export_error": patch_error,
+        "stripped_diagnostic_tests": stripped_diagnostic_tests,
+        "protected_swe_violations": protected_swe_violations,
         "stderr_tail": stderr.decode(errors="replace")[-3000:],
         "n_events": len(events),
         "turns": trial.turns,
@@ -456,18 +603,20 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
 async def run_batch(proxy, jobs, out_dir, concurrency=None, cfg=CONFIG, on_done=None, harness_name="opencode",
                     eval_fingerprint=None):
     """jobs: list of (task, model, seed, trial_id). Returns records in job order."""
-    sem = asyncio.Semaphore(concurrency or cfg["rollout"]["concurrency"])
+    eff_conc = concurrency or cfg["rollout"]["concurrency"]
+    sem = asyncio.Semaphore(eff_conc)
 
     async def one(job):
         async with sem:
             try:
                 rec = await run_trial(proxy, *job, out_dir=out_dir, cfg=cfg, harness_name=harness_name,
-                                      eval_fingerprint=eval_fingerprint)
+                                      eval_fingerprint=eval_fingerprint, run_concurrency=eff_conc)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # keep the batch alive; failed trials are excluded from training
                 rec = {"trial_id": job[3], "task_id": job[0].id, "kind": job[0].kind,
                        "harness": harness_name, "model": job[1], "seed": job[2],
+                       "run_concurrency": eff_conc,
                        "error": repr(exc), "reward": None, "turns": []}
             if on_done:
                 on_done(rec)

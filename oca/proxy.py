@@ -257,8 +257,12 @@ class CaptureProxy:
         app.router.add_post("/t/{trial}/v1/chat/completions", self.chat)
         self.runner = web.AppRunner(app, access_log=None)
         await self.runner.setup()
-        await web.TCPSite(self.runner, host, port).start()
-        self.base = f"http://{host}:{port}"
+        site = web.TCPSite(self.runner, host, port)
+        await site.start()
+        bound_port = port
+        if port == 0 and getattr(site, "_server", None) and getattr(site._server, "sockets", None):
+            bound_port = site._server.sockets[0].getsockname()[1]
+        self.base = f"http://{host}:{bound_port}"
         return self
 
     async def close(self):

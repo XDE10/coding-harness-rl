@@ -277,15 +277,34 @@ def prediction_export_counts(records: list[dict]) -> dict:
 
 
 def cached_eval_record(path: Path, identity: str, task_id: str, seed: int) -> dict | None:
+    """Return a cached terminal evaluation record iff its identity and required terminal fields match.
+
+    All valid terminal outcomes (pass, fail, `timed_out=True`, `budget_exhausted`) are preserved
+    identically so completed trials are never selectively re-rolled.
+    """
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
     except (FileNotFoundError, ValueError):
         return None
     if (isinstance(record, dict) and record.get("eval_fingerprint") == identity
             and record.get("trial_id") == path.stem and record.get("task_id") == task_id
-            and record.get("seed") == seed and not record.get("error")):
+            and record.get("seed") == seed and not record.get("error")
+            and isinstance(record.get("grade"), dict) and isinstance(record.get("turns"), list)):
         return record
     return None
+
+
+def validate_eval_out_dir(out_dir: Path, run_core_fingerprint: str) -> None:
+    """Fail closed if `out_dir` already holds a manifest from a different evaluation run."""
+    manifest_path = out_dir / "run_manifest.json"
+    if not manifest_path.is_file():
+        return
+    existing = json.loads(manifest_path.read_text(encoding="utf-8"))
+    prev = existing.get("run_core_fingerprint")
+    if prev != run_core_fingerprint:
+        raise ValueError(
+            f"Output directory {out_dir} belongs to a different evaluation run. Choose a fresh --out-dir."
+        )
 
 
 async def eval_arm(vllm_url: str, proxy_port: int, arm_name: str, served_model: str,
@@ -359,6 +378,10 @@ def main():
     ap.add_argument("--vllm-url", default="http://127.0.0.1:8000")
     ap.add_argument("--proxy-port", type=int, default=8105)
     ap.add_argument("--concurrency", type=int, default=32)
+    ap.add_argument("--allow-mixed-concurrency", action="store_true",
+                    help="Explicitly allow reusing valid terminal trials across concurrency levels (exploratory resume)")
+    ap.add_argument("--allow-runtime-lora", action="store_true",
+                    help="Explicitly authorize runtime LoRA HTTP hot-swapping during eval (static --lora-modules is default)")
     args = ap.parse_args()
     with output_lock(args.out_dir), output_lock(engine_dir(args.vllm_url)):
         run_eval(args, ap)
@@ -374,10 +397,11 @@ def run_eval(args, ap):
 
 
 def _run_eval(args, ap):
+    from .benchmarks.swe_verified import SWE_GRADER_PROTOCOL_VERIFIED, validate_frozen_subset
     from .provenance import (
         adapter_fingerprint, atomic_json, engine_identity, fingerprint, model_identity, runtime_identity, task_identities,
     )
-    from .rollout import rollout_isolation
+    from .rollout import isolation_status, rollout_isolation
 
     cfg = json.loads(args.config.read_text(encoding="utf-8")) if args.config else json.loads(json.dumps(CONFIG))
     if args.thinking:
@@ -401,47 +425,91 @@ def _run_eval(args, ap):
     if not tasks or len(args.seeds) != len(set(args.seeds)):
         ap.error("Evaluation requires at least one task and unique seeds")
     if args.split == "swe_verified" and args.kind in ("", "swe_verified") and not args.source_filter:
-        from .benchmarks.swe_verified import validate_frozen_subset
         validate_frozen_subset(tasks)
 
     rollout_isolation(cfg)
+    iso = isolation_status(cfg)
     runtime = runtime_identity(cfg, [args.harness])
     base_model = model_identity(cfg)
-    engine = engine_identity(cfg, base_model, runtime)
-    run = {"schema": 1, "harness": args.harness, "config": cfg, "engine": engine,
-           "runtime": runtime, "tasks": task_identities(tasks), "concurrency": args.concurrency}
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-    base_root = args.base_dir or args.out_dir
-    base_arm = "base_thinking" if args.thinking else "base"
     adapters = {}
     for spec in args.lora:
         name, sep, path = spec.partition("=")
         if not sep or not name or not name.replace("-", "").replace("_", "").isalnum() or name in (*adapters, "base", "base_thinking"):
             ap.error(f"Invalid, duplicate or reserved adapter name in {spec!r}")
         adapters[name] = (Path(path), adapter_fingerprint(Path(path)))
-    base_identity = fingerprint({"run": run, "adapter": None})
-    if not args.skip_base:
+
+    lora_mode = "runtime" if args.allow_runtime_lora else "static"
+    static_lora_paths = ({f"eval-{name}": cpath for name, (cpath, _) in adapters.items()}
+                         if lora_mode == "static" else {})
+    static_lora_digests = ({f"eval-{name}": digest for name, (_, digest) in adapters.items()}
+                           if lora_mode == "static" else {})
+    engine = engine_identity(
+        cfg, base_model, runtime,
+        role="eval", enable_sleep_mode=False, lora_mode=lora_mode, static_loras=static_lora_digests,
+    )
+    engine_for_cache = {k: v for k, v in engine.items() if k != "static_loras"}
+    swe_protocol = SWE_GRADER_PROTOCOL_VERIFIED if args.split == "swe_verified" else None
+    run_core = {
+        "schema": 2, "harness": args.harness, "split": args.split, "thinking": args.thinking,
+        "config": cfg, "engine": engine_for_cache, "runtime": runtime, "isolation": iso,
+        "swe_grader_protocol": swe_protocol,
+        "tasks": task_identities(tasks),
+    }
+    if not args.allow_mixed_concurrency:
+        run_core["concurrency"] = args.concurrency
+    run_core_fp = fingerprint(run_core)
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    validate_eval_out_dir(args.out_dir, run_core_fp)
+
+    external_base = bool(args.base_dir and args.base_dir.resolve() != args.out_dir.resolve())
+    base_root = args.base_dir or args.out_dir
+    base_cache_only = bool(args.skip_base or external_base)
+    base_arm = "base_thinking" if args.thinking else "base"
+    base_identity = fingerprint({"run": run_core, "adapter": None})
+
+    need_engine = (not base_cache_only) or bool(adapters)
+    if not base_cache_only:
         lock_grader_permissions()
-        ensure_vllm_running(args.vllm_url, cfg, args.out_dir / "vllm.log", engine)
+        ensure_vllm_running(
+            args.vllm_url, cfg, args.out_dir / "vllm.log", engine,
+            role="eval", enable_sleep_mode=False,
+            allow_runtime_lora=args.allow_runtime_lora,
+            static_loras=static_lora_paths or None,
+        )
     base_recs = asyncio.run(eval_arm(
         args.vllm_url, args.proxy_port, base_arm, cfg["model"]["served_name"],
         tasks, args.seeds, base_root, args.concurrency, cfg, identity=base_identity,
-        harness_name=args.harness, cache_only=args.skip_base,
+        harness_name=args.harness, cache_only=base_cache_only,
     ))
     if base_root != args.out_dir and args.split == "swe_verified":
         export_swebench_predictions(base_recs, base_arm, args.out_dir, args.seeds)
-    if args.skip_base and adapters:
+    if base_cache_only and adapters:
         lock_grader_permissions()
-        ensure_vllm_running(args.vllm_url, cfg, args.out_dir / "vllm.log", engine)
+        ensure_vllm_running(
+            args.vllm_url, cfg, args.out_dir / "vllm.log", engine,
+            role="eval", enable_sleep_mode=False,
+            allow_runtime_lora=args.allow_runtime_lora,
+            static_loras=static_lora_paths or None,
+        )
+
+    def _conc_counts(recs: list[dict]) -> dict[str, int]:
+        c = Counter(str(r.get("run_concurrency", "unknown")) for r in recs)
+        return dict(sorted(c.items()))
 
     expected_trials = len(tasks) * len(args.seeds)
     base_missing = expected_trials - sum(1 for r in base_recs if not r.get("error"))
     if base_missing > 0:
         print(f"[eval WARNING] base arm has {base_missing}/{expected_trials} errored/missing trials!", flush=True)
 
+    base_by_key = {(r["task_id"], r["seed"]): r for r in base_recs}
     report = {
         "harness": args.harness, "split": args.split, "thinking": args.thinking,
         "n_tasks": len(tasks), "seeds": args.seeds, "expected_trials": expected_trials,
+        "isolation": iso, "lora_mode": lora_mode, "swe_grader_protocol": swe_protocol,
+        "requested_concurrency": args.concurrency,
+        "mixed_concurrency_allowed": bool(args.allow_mixed_concurrency),
+        "base_concurrency_counts": _conc_counts(base_recs),
         "base_missing_or_errored": base_missing,
         "base_summary": summarize_arm(base_recs, args.seeds), "comparisons": {},
         "base_fingerprint": base_identity,
@@ -453,10 +521,11 @@ def _run_eval(args, ap):
 
     prev_alias = None
     for name, (cpath, digest) in adapters.items():
-        identity = fingerprint({"run": run, "adapter": digest})
+        identity = fingerprint({"run": run_core, "adapter": digest})
         alias = f"eval-{name}"
-        hot_load_lora(args.vllm_url, alias, Path(cpath), prev_alias)
-        prev_alias = alias
+        if args.allow_runtime_lora:
+            hot_load_lora(args.vllm_url, alias, Path(cpath), prev_alias)
+            prev_alias = alias
         lora_recs = asyncio.run(eval_arm(
             args.vllm_url, args.proxy_port, name, alias, tasks, args.seeds,
             args.out_dir, args.concurrency, cfg, identity=identity, harness_name=args.harness,
@@ -468,6 +537,12 @@ def _run_eval(args, ap):
         comp["missing_or_errored_trials"] = arm_missing
         comp["fingerprint"] = identity
         comp["adapter_sha256"] = digest
+        comp["concurrency_counts"] = _conc_counts(lora_recs)
+        comp["paired_concurrency_mismatch_trials"] = sum(
+            1 for lr in lora_recs
+            if (lr["task_id"], lr["seed"]) in base_by_key
+            and lr.get("run_concurrency") != base_by_key[(lr["task_id"], lr["seed"])].get("run_concurrency")
+        )
         comp["prediction_export"] = prediction_export_counts(lora_recs)
         report["comparisons"][name] = comp
         print(f"\n=== COMPARISON ({args.harness}) vs {name} ===", flush=True)
@@ -480,7 +555,15 @@ def _run_eval(args, ap):
         report["comparisons"][k]["holm_bonferroni_p_adj"] = adj_p
 
     out_file = args.out_dir / "eval_report.json"
-    manifest = {**run, "seeds": args.seeds, "adapters": {name: digest for name, (_, digest) in adapters.items()}}
+    manifest = {
+        **run_core,
+        "run_core_fingerprint": run_core_fp,
+        "requested_concurrency": args.concurrency,
+        "mixed_concurrency_allowed": bool(args.allow_mixed_concurrency),
+        "lora_mode": lora_mode,
+        "seeds": args.seeds,
+        "adapters": {name: digest for name, (_, digest) in adapters.items()},
+    }
     report["manifest_fingerprint"] = fingerprint(manifest)
     atomic_json(args.out_dir / "run_manifest.json", manifest)
     atomic_json(out_file, report)

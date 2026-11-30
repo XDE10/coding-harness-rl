@@ -20,7 +20,7 @@ Single-GPU colocated Agentic Reinforcement Learning (**248-module LoRA `r=32`**)
 ## Highlights
 
 - **Single 96 GB GPU Colocated RL (Zero Docker Required)**: Fits the rollout and training loop on a single GPU: **`0.48s` vLLM Sleep offload**, **`0.11s` runtime LoRA hot-swap**, **`12×–13.5×` fewer packed segments in the measured runs**, **Exact Chunked LM-Head Backward** (`248K` vocab, `~40 GiB` peak training VRAM), and **Dual-Ratio `Dr.GRPO × TIS-Clip`** calibration.
-- **11,220 Paired Evaluation Trials (0 Errored Trials, 0.0% `<think>` Leakage)**: Without cherry-picking per-suite winners, the recommended balanced adapter (`soup_v5_pi_qr_svd`) lifts the **5-suite mean from `33.12% → 44.27%` (`+11.15 pp`)**, outperforming Base on every suite and transferring **`+10.0 pp`** zero-shot to unseen `mini-swe-agent v2`.
+- **11,220 Paired Evaluation Trials (0 Recorded Infra Errors, 0.0% Explicit `<think>` Tags)**: Without cherry-picking per-suite winners, the recommended balanced adapter (`soup_v5_pi_qr_svd`) lifts the **5-suite mean from `33.12% → 44.27%` (`+11.15 pp`)**, outperforming Base on every suite and transferring **`+10.0 pp`** zero-shot to unseen `mini-swe-agent v2` *(explicit `<think>` tags = 0.0%; heuristic CoT-preamble markers are reported separately in [REPRODUCIBILITY.md](docs/REPRODUCIBILITY.md))*.
 - **Historical evaluation and Docker cross-check**: Equal-weight cross-harness merges trailed the Pi Soup in the tested matrix. The six-task official cross-check agreed with the lightweight grader in 20/23 executed trials. Three regressions missed by the lightweight runner came from one Requests task.
 - **Portable & One-Click Runnable**: Zero hardcoded personal or Colab paths — all directories resolve dynamically via `OCA_HOME` (`oca/paths.py`), with ready-to-run scripts under `scripts/`.
 
@@ -56,7 +56,7 @@ Single-GPU colocated Agentic Reinforcement Learning (**248-module LoRA `r=32`**)
 
 ---
 
-The suite table reports historical point estimates and raw p-values. Within each suite, Holm-adjusted p-values for the recommended Soup are **0.0242 / 0.0968 / 0.2709 / 0.0056 / 1.0000** in the order above. Mini-SWE seed2 has adjusted p=0.0198. The same tasks recur across harnesses. See the [reproduction and evidence index](docs/REPRODUCIBILITY.md) for the selection, evaluator and hardware boundaries.
+The suite table reports historical point estimates and raw p-values. Within each suite, Holm-adjusted p-values for the recommended Soup are **0.0242 / 0.0968 / 0.2709 / 0.0056 / 1.0000** in the order above (under a post-hoc 56-test global Holm sensitivity check across all suites and arms, **0.1012 / 0.4455 / 0.9287 / 0.0357 / 1.0000**). Mini-SWE seed2 has within-suite adjusted p=0.0198. The same tasks recur across harnesses. See the [reproduction and evidence index](docs/REPRODUCIBILITY.md) for the selection, evaluator, isolation, and hardware boundaries.
 
 ## Architecture
 

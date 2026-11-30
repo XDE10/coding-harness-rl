@@ -33,6 +33,40 @@ def _sanitize_adapter_config(cfg: dict, base_model_id: str | None = None) -> dic
     return out
 
 
+def _validate_lora_adapters(cfgs: list[dict], sds: list[dict]) -> list[str]:
+    """Validate bilateral target-module sets, A/B pairing, shapes, and supported scaling across adapters."""
+    if not cfgs or len(cfgs) != len(sds):
+        raise ValueError("Mismatched adapter configs and state dicts")
+    for idx, cfg in enumerate(cfgs):
+        if cfg.get("use_rslora") or cfg.get("use_dora"):
+            raise ValueError(f"Adapter #{idx} uses unsupported scaling mode (rslora/dora)")
+        if int(cfg.get("r", 0)) <= 0:
+            raise ValueError(f"Adapter #{idx} has invalid LoRA rank: {cfg.get('r')!r}")
+    ref_a = sorted({k.rsplit(".lora_", 1)[0] for k in sds[0] if ".lora_A." in k})
+    ref_b = sorted({k.rsplit(".lora_", 1)[0] for k in sds[0] if ".lora_B." in k})
+    if not ref_a or ref_a != ref_b:
+        raise ValueError("Adapter #0 has unpaired or empty LoRA A/B modules")
+    for idx, sd in enumerate(sds[1:], start=1):
+        a_mods = sorted({k.rsplit(".lora_", 1)[0] for k in sd if ".lora_A." in k})
+        b_mods = sorted({k.rsplit(".lora_", 1)[0] for k in sd if ".lora_B." in k})
+        if a_mods != b_mods:
+            raise ValueError(f"Adapter #{idx} has unpaired LoRA A/B modules")
+        if a_mods != ref_a:
+            missing = sorted(set(ref_a) - set(a_mods))[:5]
+            extra = sorted(set(a_mods) - set(ref_a))[:5]
+            raise ValueError(f"Adapter #{idx} target module set mismatch (missing={missing}, extra={extra})")
+        for pref in ref_a:
+            a0, b0 = sds[0][f"{pref}.lora_A.weight"], sds[0][f"{pref}.lora_B.weight"]
+            ai, bi = sd[f"{pref}.lora_A.weight"], sd[f"{pref}.lora_B.weight"]
+            if a0.ndim != 2 or b0.ndim != 2 or ai.ndim != 2 or bi.ndim != 2:
+                raise ValueError(f"Non-2D LoRA tensor at {pref}")
+            if a0.shape[1] != ai.shape[1] or b0.shape[0] != bi.shape[0]:
+                raise ValueError(f"Incompatible outer dimensions at {pref}: ({b0.shape[0]},{a0.shape[1]}) vs ({bi.shape[0]},{ai.shape[1]})")
+            if ai.shape[0] != bi.shape[1] or a0.shape[0] != b0.shape[1]:
+                raise ValueError(f"Mismatched inner LoRA rank dimensions at {pref}")
+    return ref_a
+
+
 def exact_frobenius_cosine(A1, B1, s1: float, A2, B2, s2: float) -> tuple[float, float, float]:
     """Compute exact (||ΔW1||_F, ||ΔW2||_F, cos(ΔW1, ΔW2)) without materializing d_out x d_in.
 
@@ -135,11 +169,7 @@ def merge_super_adapter_concat_2r(
     alpha_out = float(r_out * 2)
     s_out = alpha_out / r_out
 
-    prefixes = sorted({k.rsplit(".lora_", 1)[0] for k in sds[0] if ".lora_A." in k})
-    for sd in sds[1:]:
-        p_other = sorted({k.rsplit(".lora_", 1)[0] for k in sd if ".lora_A." in k})
-        if p_other != prefixes:
-            raise ValueError("Adapters have mismatched target module sets")
+    prefixes = _validate_lora_adapters(cfgs, sds)
 
     out_sd = {}
     cos_dw, n1s, n2s = [], [], []
@@ -210,7 +240,7 @@ def merge_super_adapter_qr_svd(
 
     sd1 = load_file(p1 / "adapter_model.safetensors")
     sd2 = load_file(p2 / "adapter_model.safetensors")
-    prefixes = sorted({k.rsplit(".lora_", 1)[0] for k in sd1 if ".lora_A." in k})
+    prefixes = _validate_lora_adapters([cfg1, cfg2], [sd1, sd2])
 
     out_sd = {}
     cos_dw, energy_ret, n1s, n2s = [], [], [], []
@@ -389,7 +419,8 @@ def main():
             rec = json.loads(fp.read_text(encoding="utf-8"))
             for t in rec.get("turns") or []:
                 if not t.get("aux") and t.get("prompt_token_ids") and t.get("completion_token_ids"):
-                    seqs.append((t["prompt_token_ids"] + t["completion_token_ids"])[-256:])
+                    # Keep a valid causal prefix from token 0 (never a headless suffix slice).
+                    seqs.append((t["prompt_token_ids"] + t["completion_token_ids"])[:256])
                     break
         rep = analyze_activation_alignment(
             args.base_model, parsed[0][1], parsed[1][1], seqs,

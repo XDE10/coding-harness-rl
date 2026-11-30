@@ -1,4 +1,4 @@
-"""Pi coding agent (`@earendil-works/pi-coding-agent`) harness adapter.
+"""Pi coding agent (`@mariozechner/pi-coding-agent`) harness adapter.
 
 Minimal 4-tool agent (`read,write,edit,bash`) running headless via `pi --mode json -p <prompt>`,
 routed cleanly to `CaptureProxy` through per-trial `HOME/.pi/agent/models.json`.
