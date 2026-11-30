@@ -1694,12 +1694,14 @@ class TestOcaV5(unittest.TestCase):
             root = Path(td)
             base, work = root / "base", root / "work"
             grader, arm_dir = root / "grader", root / "out" / "arm"
-            for directory in (base, work, grader / "tests_hidden", arm_dir):
+            for directory in (base, work, grader / "tests_isolated", arm_dir):
                 directory.mkdir(parents=True)
             (base / "calc.py").write_text("def mul(a, b):\n    return a + b\n", encoding="utf-8")
             (work / "calc.py").write_text("def mul(a, b):\n    return a * b\n", encoding="utf-8")
-            (grader / "tests_hidden" / "test_calc.py").write_text(
-                "from calc import mul\ndef test_mul():\n    assert mul(3, 4) == 12\n", encoding="utf-8"
+            (grader / "tests_isolated" / "test_calc.py").write_text(
+                "def test_mul(submission):\n"
+                "    assert submission.call('calc', 'mul', 3, 4) == {'value': 12}\n",
+                encoding="utf-8",
             )
 
             def task(task_id):
@@ -1728,6 +1730,7 @@ class TestOcaV5(unittest.TestCase):
             self.assertEqual(regraded["grade"]["status"], "pass")
             self.assertFalse(regraded["grade_infra_error"])
             self.assertTrue(regraded["regraded_from_persisted_artifact"])
+            self.assertIn("return a + b", (base / "calc.py").read_text(encoding="utf-8"))
 
             unsupported = task("repo-unsupported")
             persist(unsupported.id, model_patch="", patch_export_error="unsupported_file: crafted.sock")
