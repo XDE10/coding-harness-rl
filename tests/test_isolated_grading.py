@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -32,9 +33,12 @@ class IsolatedGradingTests(unittest.TestCase):
             for grade in (grade_repo, grade_swe_dir):
                 self.assertTrue(grade(self.grader, self.work)["grade_infra_error"])
         with patch.dict(os.environ, {LEGACY_GRADING_ENV: "1"}):
+            completed = subprocess.CompletedProcess([], 0, b"1 passed in 0.01s\n", b"")
             for grade in (grade_repo, grade_swe_dir):
-                self.assertEqual(grade(self.grader, self.work)["status"], "pass")
-                self.assertTrue(grade(self.grader, self.work, allow_legacy=False)["grade_infra_error"])
+                with patch(f"{grade.__module__}._run_in_grader_sandbox", return_value=completed) as run:
+                    self.assertEqual(grade(self.grader, self.work)["status"], "pass")
+                    self.assertTrue(grade(self.grader, self.work, allow_legacy=False)["grade_infra_error"])
+                    run.assert_called_once()
 
     def test_run_preflight_records_policy_and_rejects_unmigrated_tasks(self):
         task = SimpleNamespace(kind="swe_verified", grader_dir=self.grader, id="unmigrated-task")
@@ -51,13 +55,13 @@ class IsolatedGradingTests(unittest.TestCase):
         (self.grader / "swe_spec.json").write_text(json.dumps({
             "runner": "django_runtests", "django_labels": ["example"],
         }))
-        with patch("oca.benchmarks.swe_verified.subprocess.run") as run:
+        with patch("oca.benchmarks.swe_verified._run_in_grader_sandbox") as run:
             self.assertTrue(grade_swe_dir(self.grader, self.work, allow_legacy=False)["grade_infra_error"])
             run.assert_not_called()
             run.return_value = SimpleNamespace(returncode=0, stdout=b"Ran 2 tests in 0.01s\n\nOK\n", stderr=b"")
             verdict = grade_swe_dir(self.grader, self.work, allow_legacy=True)
             self.assertEqual((verdict["status"], verdict["passed"]), ("pass", 2))
-            self.assertEqual(run.call_args.args[0][2:], ["tests/runtests.py", "--verbosity=1", "--parallel=1", "example"])
+            self.assertEqual(run.call_args.args[1][1:], ["tests/runtests.py", "--verbosity=1", "--parallel=1", "example"])
 
     def test_isolated_swe_uses_candidate_patch_without_copying_hidden_assets(self):
         isolated = self.grader / "tests_isolated"
@@ -77,8 +81,10 @@ class IsolatedGradingTests(unittest.TestCase):
             self.assertIn("return 3", (candidate / "solution.py").read_text())
             return {"status": "pass", "grading_protocol": ISOLATED_GRADER_PROTOCOL}
 
-        with patch("oca.benchmarks.swe_verified.grade_isolated_suite", side_effect=trusted_grader):
-            result = grade_swe_dir(self.grader, self.work, model_patch=model_patch, allow_legacy=True)
+        for grade in (grade_repo, grade_swe_dir):
+            with patch(f"{grade.__module__}.grade_isolated_suite", side_effect=trusted_grader):
+                result = grade(self.grader, self.work, model_patch=model_patch, allow_legacy=True)
+            self.assertEqual(result["status"], "pass")
         self.assertEqual(result["swe_grader_protocol"], ISOLATED_GRADER_PROTOCOL)
         self.assertIn("return 2", (self.work / "solution.py").read_text())
 

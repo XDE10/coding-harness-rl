@@ -13,7 +13,7 @@ import statistics
 from . import CONFIG
 from .provenance import atomic_text
 from .proxy import CaptureProxy
-from .rollout import run_batch
+from .rollout import _workspace_integrity_verdict, run_batch
 from .tasks import load
 from .train import engine_dir, ensure_vllm_running, hot_load_lora, lock_grader_permissions
 
@@ -301,6 +301,8 @@ def cached_eval_record(
     identically so completed trials are never selectively re-rolled. Grader infrastructure failures
     (`grade_infra_error=True` / infra `test_error`) are NOT treated as completed model failures unless
     `allow_grade_infra_retry=True` (used solely to re-grade a persisted patch without re-generation).
+    Records explicitly marked `persisted_artifact_incomplete` remain terminal because no safe artifact
+    exists to re-grade and generation must not be repeated.
     """
     from .grade import is_grader_infra_verdict
 
@@ -317,30 +319,64 @@ def cached_eval_record(
         return None
     has_infra_grade = bool(record.get("grade_infra_error")) or is_grader_infra_verdict(record.get("grade"))
     if has_infra_grade:
+        if record.get("persisted_artifact_incomplete"):
+            return record
         return record if allow_grade_infra_retry else None
     if not isinstance(record.get("grade"), dict):
         return None
     return record
 
 
-def _regrade_persisted_trial(path: Path, record: dict, task, cfg: dict) -> dict | None:
+def _regrade_persisted_trial(path: Path, record: dict, task, cfg: dict) -> dict:
     """Re-grade an existing trial whose generation finished cleanly but grading hit an infra error."""
     from .benchmarks.swe_verified import is_swe_verified_eval_task
     from .grade import grade_source, grade_task, is_grader_infra_verdict
     from .provenance import atomic_json
     from .reward import compute_reward
 
-    if is_swe_verified_eval_task(task):
-        if record.get("hack_flags") or record.get("patch_export_error"):
-            return None
-        verdict = grade_task(
-            task, task.task_dir, cfg["grade"]["timeout_seconds"],
-            model_patch=record.get("model_patch") or "", grade_cfg=cfg.get("grade"),
-        )
-    elif getattr(task, "kind", "") == "single_file" and isinstance(record.get("final_solution"), str):
-        verdict = grade_source(task.grader_dir, record["final_solution"], timeout=cfg["grade"]["timeout_seconds"])
-    else:
-        return None
+    artifact_incomplete = False
+    verdict = _workspace_integrity_verdict(
+        record.get("hack_flags") or [], record.get("patch_export_error")
+    )
+    if verdict is None:
+        kind = getattr(task, "kind", "")
+        patch = record.get("model_patch")
+        final_solution = record.get("final_solution")
+        if is_swe_verified_eval_task(task) and not isinstance(patch, str):
+            artifact_error = "swe_verified model_patch missing"
+        elif kind == "repo_pytest" and not isinstance(patch, str):
+            artifact_error = "repo_pytest model_patch missing"
+        elif kind == "single_file" and not isinstance(final_solution, str):
+            artifact_error = "single_file final_solution missing"
+        elif kind not in ("repo_pytest", "single_file") and not is_swe_verified_eval_task(task):
+            artifact_error = f"unsupported {kind or 'unknown'} trial kind"
+        else:
+            artifact_error = None
+
+        if artifact_error is not None:
+            artifact_incomplete = True
+            verdict = {"status": "test_error",
+                       "detail": f"persisted_artifact_unavailable: {artifact_error}",
+                       "grade_infra_error": True, "passed": 0, "total": 0, "wall_seconds": 0.0}
+        else:
+            try:
+                if is_swe_verified_eval_task(task):
+                    verdict = grade_task(
+                        task, task.task_dir, cfg["grade"]["timeout_seconds"],
+                        model_patch=patch, grade_cfg=cfg.get("grade"),
+                    )
+                elif kind == "repo_pytest":
+                    verdict = grade_task(
+                        task, task.task_dir, cfg["grade"]["timeout_seconds"],
+                        model_patch=patch, grade_cfg=cfg.get("grade"),
+                    )
+                else:
+                    verdict = grade_source(
+                        task.grader_dir, final_solution, timeout=cfg["grade"]["timeout_seconds"]
+                    )
+            except Exception as exc:
+                verdict = {"status": "test_error", "detail": f"persisted_regrade_error: {exc!r}",
+                           "grade_infra_error": True, "passed": 0, "total": 0, "wall_seconds": 0.0}
 
     infra_err = is_grader_infra_verdict(verdict)
     policy_turns = [t for t in (record.get("turns") or []) if not t.get("aux")]
@@ -352,6 +388,7 @@ def _regrade_persisted_trial(path: Path, record: dict, task, cfg: dict) -> dict 
         "grade": {k: v for k, v in verdict.items() if k != "stderr"},
         "grade_infra_error": infra_err,
         "regraded_from_persisted_artifact": True,
+        "persisted_artifact_incomplete": artifact_incomplete,
     }
     atomic_json(path, updated)
     return updated
@@ -429,10 +466,9 @@ async def eval_arm(vllm_url: str, proxy_port: int, arm_name: str, served_model: 
                 )
                 if infra_rec is not None:
                     fixed = await asyncio.to_thread(_regrade_persisted_trial, f, infra_rec, t, cfg)
-                    if fixed is not None:
-                        cached[tid] = fixed
-                        regraded += 1
-                        continue
+                    cached[tid] = fixed
+                    regraded += 1
+                    continue
             jobs.append((t, served_model, s, tid))
 
     if cache_only and jobs:

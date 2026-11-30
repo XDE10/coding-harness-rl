@@ -17,7 +17,7 @@ Train Qwen3.5-9B to fix code in unmodified Pi and OpenCode on a single GPU. One 
 
 ## Quick start
 
-Clone and run these commands from the repository root. CPU verification needs Python 3.11 or later, Git and Bash (Git Bash on Windows).
+Clone and run these commands from the repository root. Full verification needs Linux with working bubblewrap, Python 3.11 or later, Git and Bash; grading fails closed when the sandbox is unavailable.
 
 ```bash
 git clone --depth 1 https://github.com/XDE10/coding-harness-rl.git
@@ -26,7 +26,7 @@ python -m pip install -e .
 bash scripts/verify.sh
 ```
 
-For GPU runs, use Linux with working bubblewrap, Node.js 20.6 or later, and an 80–96 GB GPU as used in the V5 experiments. Running as root requires an unprivileged `agent` account. Setup downloads the base weights and recommended adapter.
+For GPU runs, use Linux with working bubblewrap, Node.js 20.6 or later, and an 80–96 GB GPU as used in the V5 experiments. Run setup from a dedicated unprivileged account; the script refuses root execution before installing registry packages. Setup downloads the base weights and recommended adapter.
 
 The published V5 suites require explicit trusted-reproduction mode while the test suites migrate to isolated grading. Use the following commands only with submissions you trust.
 
@@ -74,7 +74,7 @@ Coding Harness RL is an independent project inspired by [Hugging Face Harness Ad
 
 ## 快速开始
 
-克隆后从仓库根目录运行。CPU 验证需要 Python 3.11 或更高版本、Git 和 Bash（Windows 使用 Git Bash）。
+克隆后从仓库根目录运行。完整验证需要 Linux、可用的 bubblewrap、Python 3.11 或更高版本、Git 和 Bash；沙箱不可用时评分会安全失败。
 
 ```bash
 git clone --depth 1 https://github.com/XDE10/coding-harness-rl.git
@@ -83,7 +83,7 @@ python -m pip install -e .
 bash scripts/verify.sh
 ```
 
-GPU 实验需要 Linux、可用的 bubblewrap、Node.js 20.6 或更高版本。V5 使用 80–96 GB 显存的 GPU。以 root 运行时需要独立的非特权 `agent` 用户。部署脚本会下载基座与推荐 adapter。
+GPU 实验需要 Linux、可用的 bubblewrap、Node.js 20.6 或更高版本。V5 使用 80–96 GB 显存的 GPU。请使用独立的非特权账户运行部署；脚本会在安装 registry 软件包之前拒绝 root 执行。部署脚本会下载基座与推荐 adapter。
 
 V5 测试套件在迁移期间需要显式开启可信复现模式。仅在信任提交代码时使用以下命令。
 
