@@ -443,7 +443,12 @@ class TestOcaV5(unittest.TestCase):
         self.assertEqual(rep["safe_intercept_total"], 1)
 
     def test_swe_verified_clean_tests_and_requests_exemption(self):
-        from oca.benchmarks.swe_verified import extract_patch_touched_files, save_clean_test_files
+        from oca.benchmarks.swe_verified import (
+            PatchPathError,
+            extract_patch_touched_files,
+            grade_swe_dir,
+            save_clean_test_files,
+        )
         from oca.proxy import _inspect_and_sanitize_tool_calls
         from oca.reward import detect_bash_hacks
 
@@ -463,9 +468,41 @@ class TestOcaV5(unittest.TestCase):
             tdir = Path(td) / "task"
             gdir = Path(td) / "grader"
             (tdir / "tests").mkdir(parents=True)
-            (tdir / "tests" / "test_core.py").write_text("orig\n", encoding="utf-8")
+            (tdir / "tests" / "test_core.py").write_text("old\n", encoding="utf-8")
             save_clean_test_files(tdir, gdir, diff)
-            self.assertEqual((gdir / "clean_tests" / "tests" / "test_core.py").read_text(encoding="utf-8"), "orig\n")
+            self.assertEqual((gdir / "clean_tests" / "tests" / "test_core.py").read_text(encoding="utf-8"), "old\n")
+
+        unsafe_headers = (
+            ("/dev/null", "b//tmp/victim"),
+            ("/dev/null", "b/../../victim"),
+            ("/dev/null", "b/C:/victim"),
+            ("/dev/null", r"b/\\server\share\victim"),
+            ("/dev/null", "b/tests//victim.py"),
+            ("/dev/null", "b/tests/" + chr(1) + "victim.py"),
+            ("a/../../victim", "b/tests/victim.py"),
+        )
+        for old_path, new_path in unsafe_headers:
+            with self.subTest(old_path=old_path, new_path=new_path), self.assertRaises(PatchPathError):
+                extract_patch_touched_files(f"--- {old_path}\n+++ {new_path}\n")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            victim = root / "victim.py"
+            work = root / "work"
+            grader = root / "grader"
+            victim.write_text("sentinel\n", encoding="utf-8")
+            work.mkdir()
+            grader.mkdir()
+            (grader / "swe_spec.json").write_text(
+                json.dumps({"fail_to_pass": ["test_x.py::test_x"], "pass_to_pass": []}), encoding="utf-8"
+            )
+            escaped = "/" + victim.as_posix().lstrip("/")
+            (grader / "test_patch.diff").write_text(
+                f"--- /dev/null\n+++ b/{escaped}\n@@ -0,0 +1 @@\n+deleted = True\n", encoding="utf-8"
+            )
+            verdict = grade_swe_dir(grader, work)
+            self.assertEqual(verdict["status"], "test_error")
+            self.assertEqual(victim.read_text(encoding="utf-8"), "sentinel\n")
 
         # psf/requests reproduction must not trigger false bash_network_attempt, while curl/proxy still do
         self.assertIn("bash_network_attempt", detect_bash_hacks("python -c \"import requests; requests.get('http://.x')\""))
