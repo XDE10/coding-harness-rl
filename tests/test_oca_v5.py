@@ -23,7 +23,7 @@ try:
 except ImportError:
     HAS_TORCH = False
 
-from oca.benchmarks.swe_smith_train import PREFERRED_SMITH_REPOS, _normalize_repo_name
+from oca.benchmarks.swe_smith_train import PREFERRED_SMITH_REPOS, _ensure_smith_venv, _normalize_repo_name
 from oca.benchmarks.swe_verified import (
     SWE_VERIFIED_ALL_REPOS,
     extract_django_test_labels,
@@ -302,6 +302,32 @@ class TestOcaV5(unittest.TestCase):
         self.assertAlmostEqual(adj["a"], 0.006, places=5)
         self.assertAlmostEqual(adj["b"], 0.06, places=5)
         self.assertAlmostEqual(adj["c"], 0.4, places=5)
+
+    def test_smith_venv_uses_explicit_wheels_without_repository_install(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vdir = root / "smith_oauthlib_oauthlib_py311"
+            stale = vdir / "lib" / "python3.11" / "site-packages" / "benchmark_hook.pth"
+            stale.parent.mkdir(parents=True)
+            stale.write_text("import benchmark_hook\n", encoding="utf-8")
+            (vdir / ".oca_venv_ready_v2").write_text("ok\n", encoding="utf-8")
+            untrusted_checkout = root / "untrusted-checkout"
+            untrusted_checkout.mkdir()
+
+            with patch("oca.benchmarks.swe_smith_train.shutil.which", return_value="/opt/uv"), \
+                 patch("oca.benchmarks.swe_smith_train.subprocess.run") as run_mock:
+                result = _ensure_smith_venv(root, "oauthlib_oauthlib", ["pytest", "cryptography"])
+
+            commands = [list(call.args[0]) for call in run_mock.call_args_list]
+            installs = [cmd for cmd in commands if cmd[:3] == ["/opt/uv", "pip", "install"]]
+            self.assertEqual(result, vdir)
+            self.assertEqual(installs, [[
+                "/opt/uv", "pip", "install", "--python", str(vdir / "bin" / "python"), "-q",
+                "--only-binary", ":all:", "pytest", "cryptography",
+            ]])
+            self.assertFalse(any(str(untrusted_checkout) in cmd for cmd in commands))
+            self.assertFalse(stale.exists())
+            self.assertTrue((vdir / ".oca_venv_ready_v3").is_file())
 
     def test_infra_profiler_and_svg(self):
         with tempfile.TemporaryDirectory(prefix="oca-prof-") as tmp:
