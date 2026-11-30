@@ -1,14 +1,15 @@
 """Run coding-agent trials (OpenCode / Pi) through CaptureProxy and grade them safely.
 
-Supports `single_file`, `repo_pytest`, and `swe_verified` tasks. On Linux/Colab:
+Supports `single_file`, `repo_pytest`, and `swe_verified` tasks. On Linux:
 - Tightens per-trial temp workspace permissions to `0700` (preventing cross-trial peeking across
   concurrent workers);
-- Automatically wraps harness execution in `bubblewrap (bwrap)` mount/PID/IPC sandbox when supported
-  by the host kernel (keeping `runs/`, `grader/`, and sibling trial workspaces
-  invisible while still allowing loopback proxy traffic), with transparent fallback to unprivileged
-  `agent` UID isolation when container kernels disable user namespaces.
+- Wraps harness execution in a `bubblewrap` mount/PID/IPC sandbox (keeping `runs/`, `grader/`, and
+  sibling trial workspaces invisible while allowing loopback proxy traffic); and
+- Places every descendant in mandatory cgroup-v2 CPU, memory, PID, and I/O quotas while retaining
+  bounded stdout/stderr tails. The V5 protocol fails closed without delegated controllers and tmpfs.
 """
 import asyncio
+import atexit
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,11 @@ import signal
 import subprocess
 import tempfile
 import time
+
+try:
+    import resource
+except ImportError:  # Windows host (only unit tests / offline helpers)
+    resource = None
 
 from . import CONFIG
 from .grade import grade_task
@@ -44,6 +50,485 @@ PROMPT_REPO = (
 
 _BWRAP_OK: bool | None = None
 _BWRAP_NET_OK: bool | None = None
+_CGROUP_POOL = None
+
+_REQUIRED_CGROUP_CONTROLLERS = frozenset({"cpu", "io", "memory", "pids"})
+_SYSTEM_RO_PATHS = (
+    "/usr", "/bin", "/lib", "/lib64", "/sbin", "/etc/alternatives", "/etc/ssl",
+    "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/etc/passwd",
+    "/etc/group", "/etc/hosts", "/etc/resolv.conf",
+)
+
+
+def _resource_profile(cfg: dict) -> dict | None:
+    """Validate and return the fail-closed rollout resource profile."""
+    profile = cfg["rollout"].get("resource_limits")
+    if not profile:
+        raise RuntimeError("rollout execution requires a fail-closed resource_limits profile")
+    required_positive = (
+        "memory_max_bytes", "pids_max", "cpu_quota_us", "cpu_period_us",
+        "io_read_bps", "io_write_bps", "io_read_iops", "io_write_iops",
+        "max_stdout_bytes", "max_stderr_bytes", "max_event_line_bytes",
+        "rlimit_cpu_seconds", "rlimit_address_space_bytes", "rlimit_file_size_bytes",
+        "rlimit_nproc", "rlimit_nofile", "aggregate_memory_max_bytes",
+        "aggregate_pids_max", "aggregate_cpu_quota_us", "aggregate_io_read_bps",
+        "aggregate_io_write_bps", "aggregate_io_read_iops", "aggregate_io_write_iops",
+        "host_memory_reserve_bytes", "host_cpu_reserve_cores", "host_pids_reserve",
+    )
+    for key in required_positive:
+        value = profile.get(key)
+        if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+            raise RuntimeError(f"rollout resource profile requires a positive integer {key}")
+    if profile.get("memory_swap_max_bytes") != 0:
+        raise RuntimeError("rollout resource profile must disable swap with memory_swap_max_bytes=0")
+    if not profile.get("require_cgroup_v2"):
+        raise RuntimeError("rollout resource profile must require cgroup v2")
+    if not profile.get("require_tmpfs_workdir"):
+        raise RuntimeError("rollout resource profile must require a tmpfs workdir")
+    # Detach security-sensitive state from mutable caller configuration. A later profile change
+    # will compare unequal to the process-wide pool and fail instead of weakening an installed pool.
+    return {**profile, "io_devices": list(profile.get("io_devices") or [])}
+
+
+def _validate_resource_budget(profile: dict | None, concurrency: int) -> None:
+    """Reject scheduling that can exceed the aggregate rollout cgroup budget."""
+    if profile is None:
+        return
+    if not isinstance(concurrency, int) or isinstance(concurrency, bool) or concurrency <= 0:
+        raise RuntimeError("rollout concurrency must be a positive integer")
+    checks = (
+        ("memory", profile["memory_max_bytes"], profile["aggregate_memory_max_bytes"]),
+        ("PIDs", profile["pids_max"], profile["aggregate_pids_max"]),
+        ("CPU", profile["cpu_quota_us"], profile["aggregate_cpu_quota_us"]),
+        ("read bandwidth", profile["io_read_bps"], profile["aggregate_io_read_bps"]),
+        ("write bandwidth", profile["io_write_bps"], profile["aggregate_io_write_bps"]),
+        ("read IOPS", profile["io_read_iops"], profile["aggregate_io_read_iops"]),
+        ("write IOPS", profile["io_write_iops"], profile["aggregate_io_write_iops"]),
+    )
+    for label, per_trial, aggregate in checks:
+        if per_trial * concurrency > aggregate:
+            raise RuntimeError(
+                f"rollout concurrency {concurrency} exceeds aggregate {label} budget "
+                f"({per_trial} per trial, {aggregate} aggregate)"
+            )
+
+
+def _decode_mount_path(value: str) -> str:
+    return value.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")
+
+
+def _mount_for(path: Path) -> tuple[Path, str]:
+    """Return the deepest Linux mount point and filesystem type containing path."""
+    resolved = path.resolve()
+    best: tuple[Path, str] | None = None
+    try:
+        lines = Path("/proc/self/mountinfo").read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        raise RuntimeError("cannot inspect mounts for the rollout resource profile") from exc
+    for line in lines:
+        fields = line.split()
+        try:
+            separator = fields.index("-")
+            mount_point = Path(_decode_mount_path(fields[4]))
+            fs_type = fields[separator + 1]
+            resolved.relative_to(mount_point)
+        except (ValueError, IndexError):
+            continue
+        if best is None or len(mount_point.parts) > len(best[0].parts):
+            best = (mount_point, fs_type)
+    if best is None:
+        raise RuntimeError(f"cannot resolve the filesystem containing rollout workdir {resolved}")
+    return best
+
+
+def _require_tmpfs_workdir(path: Path, profile: dict | None) -> None:
+    if profile is None or not profile["require_tmpfs_workdir"]:
+        return
+    mount_point, fs_type = _mount_for(path)
+    if fs_type != "tmpfs":
+        raise RuntimeError(
+            f"rollout resource profile requires a tmpfs workdir; {path} is on {fs_type} at {mount_point}"
+        )
+
+
+def _cgroup2_root(profile: dict) -> Path:
+    mount_point = None
+    try:
+        for line in Path("/proc/self/mountinfo").read_text(encoding="utf-8").splitlines():
+            fields = line.split()
+            separator = fields.index("-")
+            if fields[separator + 1] == "cgroup2":
+                mount_point = Path(_decode_mount_path(fields[4]))
+                break
+    except (OSError, ValueError, IndexError) as exc:
+        raise RuntimeError("rollout resource profile requires a mounted cgroup v2 hierarchy") from exc
+    if mount_point is None:
+        raise RuntimeError("rollout resource profile requires a mounted cgroup v2 hierarchy")
+    configured = str(profile.get("cgroup_root") or "").strip()
+    if configured:
+        root = Path(configured).resolve()
+        try:
+            root.relative_to(mount_point.resolve())
+        except ValueError as exc:
+            raise RuntimeError(f"configured cgroup_root must be inside {mount_point}") from exc
+        return root
+    try:
+        membership = next(
+            line.removeprefix("0::").strip()
+            for line in Path("/proc/self/cgroup").read_text(encoding="utf-8").splitlines()
+            if line.startswith("0::")
+        )
+    except (OSError, StopIteration) as exc:
+        raise RuntimeError("cannot resolve the current cgroup v2 membership") from exc
+    return mount_point / membership.lstrip("/")
+
+
+def _write_cgroup(path: Path, value: str) -> None:
+    try:
+        path.write_text(value, encoding="ascii")
+    except OSError as exc:
+        raise RuntimeError(f"cannot install rollout cgroup control {path.name}") from exc
+
+
+def _parse_counter_file(path: Path) -> dict[str, int]:
+    counters = {}
+    try:
+        for line in path.read_text(encoding="ascii").splitlines():
+            key, value, *_ = line.split()
+            counters[key] = int(value)
+    except (OSError, ValueError):
+        return {}
+    return counters
+
+
+def _finite_cgroup_limit(path: Path) -> int | None:
+    try:
+        value = path.read_text(encoding="ascii").strip()
+        return None if value == "max" else int(value)
+    except (OSError, ValueError):
+        return None
+
+
+def _validate_host_capacity(root: Path, profile: dict) -> None:
+    """Keep aggregate rollout quotas below parent/host capacity with explicit reserves."""
+    try:
+        physical_memory = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (AttributeError, OSError, ValueError):
+        physical_memory = 0
+    parent_memory = _finite_cgroup_limit(root / "memory.max") or physical_memory
+    current_memory = _finite_cgroup_limit(root / "memory.current") or 0
+    if (not parent_memory or profile["aggregate_memory_max_bytes"]
+            + profile["host_memory_reserve_bytes"] > parent_memory - current_memory):
+        raise RuntimeError("aggregate rollout memory budget does not leave the required host reserve")
+
+    cpu_count = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 0)
+    parent_cpu_cores = float(cpu_count)
+    try:
+        quota, period = (root / "cpu.max").read_text(encoding="ascii").split()
+        if quota != "max":
+            parent_cpu_cores = min(parent_cpu_cores, int(quota) / int(period))
+    except (OSError, ValueError, ZeroDivisionError):
+        pass
+    aggregate_cpu_cores = profile["aggregate_cpu_quota_us"] / profile["cpu_period_us"]
+    if aggregate_cpu_cores + profile["host_cpu_reserve_cores"] > parent_cpu_cores:
+        raise RuntimeError("aggregate rollout CPU budget does not leave the required host reserve")
+
+    parent_pids = _finite_cgroup_limit(root / "pids.max")
+    current_pids = _finite_cgroup_limit(root / "pids.current") or 0
+    if (parent_pids is not None and profile["aggregate_pids_max"]
+            + profile["host_pids_reserve"] > parent_pids - current_pids):
+        raise RuntimeError("aggregate rollout PID budget does not leave the required host reserve")
+
+
+def _io_devices(paths: list[Path], profile: dict) -> list[str]:
+    devices = set()
+    for raw in profile.get("io_devices") or []:
+        major, separator, minor = str(raw).partition(":")
+        if not separator or not major.isdigit() or not minor.isdigit():
+            raise RuntimeError(f"invalid cgroup I/O device {raw!r}; expected MAJOR:MINOR")
+        devices.add(f"{int(major)}:{int(minor)}")
+    for path in paths:
+        try:
+            dev = path.stat().st_dev
+        except OSError:
+            continue
+        major, minor = os.major(dev), os.minor(dev)
+        # tmpfs and virtual filesystems have no block device to throttle. Their writes are
+        # bounded by memory.max and are intentionally omitted from io.max.
+        if major:
+            devices.add(f"{major}:{minor}")
+    if not devices:
+        raise RuntimeError("rollout resource profile could not resolve a block device for cgroup I/O limits")
+    return sorted(devices, key=lambda item: tuple(map(int, item.split(":"))))
+
+
+class _CgroupPool:
+    """Process-wide aggregate cgroup containing one bounded child per active trial."""
+
+    def __init__(self, profile: dict, io_paths: list[Path]):
+        self.profile = profile
+        self.root = _cgroup2_root(profile)
+        self.path = self.root / f"oca-rollouts-{os.getpid()}-{secrets.token_hex(4)}"
+        self.devices: set[str] = set()
+        _validate_host_capacity(self.root, profile)
+        try:
+            available = set((self.root / "cgroup.controllers").read_text(encoding="ascii").split())
+        except OSError as exc:
+            raise RuntimeError(f"cgroup root {self.root} is not delegated to this process") from exc
+        missing = _REQUIRED_CGROUP_CONTROLLERS - available
+        if missing:
+            raise RuntimeError(f"cgroup root {self.root} is missing controllers: {', '.join(sorted(missing))}")
+        try:
+            enabled = set((self.root / "cgroup.subtree_control").read_text(encoding="ascii").split())
+            if not _REQUIRED_CGROUP_CONTROLLERS <= enabled:
+                _write_cgroup(
+                    self.root / "cgroup.subtree_control",
+                    " ".join(f"+{name}" for name in sorted(_REQUIRED_CGROUP_CONTROLLERS)),
+                )
+            self.path.mkdir(mode=0o700)
+            self._write_limits(profile, aggregate=True)
+            _write_cgroup(
+                self.path / "cgroup.subtree_control",
+                " ".join(f"+{name}" for name in sorted(_REQUIRED_CGROUP_CONTROLLERS)),
+            )
+            if not (self.path / "cgroup.kill").exists():
+                raise RuntimeError("rollout resource profile requires cgroup.kill support")
+            self.ensure_io_devices(io_paths)
+        except Exception:
+            try:
+                self.path.rmdir()
+            except OSError:
+                pass
+            raise
+
+    def _write_limits(self, profile: dict, *, aggregate: bool) -> None:
+        prefix = "aggregate_" if aggregate else ""
+        _write_cgroup(self.path / "memory.max", str(profile[f"{prefix}memory_max_bytes"]))
+        _write_cgroup(self.path / "memory.swap.max", str(profile.get(f"{prefix}memory_swap_max_bytes", 0)))
+        _write_cgroup(self.path / "pids.max", str(profile[f"{prefix}pids_max"]))
+        quota = profile[f"{prefix}cpu_quota_us"]
+        _write_cgroup(self.path / "cpu.max", f"{quota} {profile['cpu_period_us']}")
+
+    def ensure_io_devices(self, paths: list[Path]) -> list[str]:
+        devices = _io_devices(paths, self.profile)
+        new_devices = set(devices) - self.devices
+        for device in sorted(new_devices):
+            _write_cgroup(
+                self.path / "io.max",
+                f"{device} rbps={self.profile['aggregate_io_read_bps']} "
+                f"wbps={self.profile['aggregate_io_write_bps']} "
+                f"riops={self.profile['aggregate_io_read_iops']} "
+                f"wiops={self.profile['aggregate_io_write_iops']}",
+            )
+        self.devices.update(new_devices)
+        return devices
+
+    def trial(self, trial_id: str, io_paths: list[Path]):
+        devices = self.ensure_io_devices(io_paths)
+        return _TrialCgroup(self, trial_id, devices)
+
+    def close(self) -> None:
+        if not self.path.exists():
+            return
+        try:
+            _write_cgroup(self.path / "cgroup.kill", "1")
+        except RuntimeError:
+            pass
+        for child in self.path.iterdir():
+            if child.is_dir():
+                try:
+                    child.rmdir()
+                except OSError:
+                    pass
+        try:
+            self.path.rmdir()
+        except OSError:
+            pass
+
+
+class _TrialCgroup:
+    def __init__(self, pool: _CgroupPool, trial_id: str, devices: list[str]):
+        safe_id = "".join(c if c.isalnum() or c in "-_" else "-" for c in trial_id)[:48]
+        self.profile = pool.profile
+        self.path = pool.path / f"trial-{safe_id}-{secrets.token_hex(4)}"
+        self.path.mkdir(mode=0o700)
+        try:
+            _write_cgroup(self.path / "memory.max", str(self.profile["memory_max_bytes"]))
+            _write_cgroup(self.path / "memory.swap.max", str(self.profile["memory_swap_max_bytes"]))
+            _write_cgroup(self.path / "pids.max", str(self.profile["pids_max"]))
+            _write_cgroup(
+                self.path / "cpu.max",
+                f"{self.profile['cpu_quota_us']} {self.profile['cpu_period_us']}",
+            )
+            for device in devices:
+                _write_cgroup(
+                    self.path / "io.max",
+                    f"{device} rbps={self.profile['io_read_bps']} wbps={self.profile['io_write_bps']} "
+                    f"riops={self.profile['io_read_iops']} wiops={self.profile['io_write_iops']}",
+                )
+            if not (self.path / "cgroup.kill").exists():
+                raise RuntimeError("rollout resource profile requires cgroup.kill support")
+        except Exception:
+            try:
+                self.path.rmdir()
+            except OSError:
+                pass
+            raise
+
+    def attach_current_process(self) -> None:
+        fd = os.open(self.path / "cgroup.procs", os.O_WRONLY | getattr(os, "O_CLOEXEC", 0))
+        try:
+            os.write(fd, b"0")
+        finally:
+            os.close(fd)
+
+    def stats(self) -> dict:
+        memory = _parse_counter_file(self.path / "memory.events")
+        pids = _parse_counter_file(self.path / "pids.events")
+        cpu = _parse_counter_file(self.path / "cpu.stat")
+        return {
+            "memory_max": memory.get("max", 0),
+            "memory_oom": memory.get("oom", 0),
+            "memory_oom_kill": memory.get("oom_kill", 0),
+            "pids_max": pids.get("max", 0),
+            "cpu_throttled_usec": cpu.get("throttled_usec", 0),
+        }
+
+    def destroy(self) -> dict:
+        _write_cgroup(self.path / "cgroup.kill", "1")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            events = _parse_counter_file(self.path / "cgroup.events")
+            if events.get("populated") == 0:
+                break
+            time.sleep(0.01)
+        stats = self.stats()
+        try:
+            self.path.rmdir()
+        except OSError as exc:
+            raise RuntimeError(f"rollout cgroup {self.path.name} did not drain during cleanup") from exc
+        return stats
+
+
+def _get_cgroup_pool(profile: dict, io_paths: list[Path]) -> _CgroupPool:
+    global _CGROUP_POOL
+    if _CGROUP_POOL is None:
+        _CGROUP_POOL = _CgroupPool(profile, io_paths)
+    elif _CGROUP_POOL.profile != profile:
+        raise RuntimeError("one process cannot mix rollout resource profiles")
+    else:
+        _CGROUP_POOL.ensure_io_devices(io_paths)
+    return _CGROUP_POOL
+
+
+def _close_cgroup_pool() -> None:
+    global _CGROUP_POOL
+    if _CGROUP_POOL is not None:
+        _CGROUP_POOL.close()
+        _CGROUP_POOL = None
+
+
+atexit.register(_close_cgroup_pool)
+
+
+def _set_max_rlimit(kind: int, maximum: int) -> None:
+    """Install a maximum without attempting to raise a stricter inherited hard limit."""
+    _, inherited_hard = resource.getrlimit(kind)
+    effective = maximum if inherited_hard == resource.RLIM_INFINITY else min(maximum, inherited_hard)
+    if effective <= 0:
+        raise RuntimeError("inherited process resource limit prevents rollout execution")
+    resource.setrlimit(kind, (effective, effective))
+
+
+def _apply_rollout_rlimits(profile: dict) -> None:
+    if resource is None:
+        raise RuntimeError("rollout resource profile requires POSIX rlimits")
+    _set_max_rlimit(resource.RLIMIT_CPU, profile["rlimit_cpu_seconds"])
+    _set_max_rlimit(resource.RLIMIT_AS, profile["rlimit_address_space_bytes"])
+    _set_max_rlimit(resource.RLIMIT_FSIZE, profile["rlimit_file_size_bytes"])
+    _set_max_rlimit(resource.RLIMIT_NPROC, profile["rlimit_nproc"])
+    _set_max_rlimit(resource.RLIMIT_NOFILE, profile["rlimit_nofile"])
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+
+
+async def _drain_bounded(stream, max_bytes: int, max_line_bytes: int = 0) -> dict:
+    """Drain a pipe without backpressure while retaining only a fixed-size tail."""
+    tail = bytearray()
+    line = bytearray()
+    dropping_line = False
+    truncated = False
+    json_events = 0
+
+    def finish_line() -> None:
+        nonlocal dropping_line, json_events
+        if max_line_bytes and not dropping_line and line:
+            try:
+                json.loads(line)
+                json_events += 1
+            except (ValueError, UnicodeDecodeError):
+                pass
+        line.clear()
+        dropping_line = False
+
+    while True:
+        chunk = await stream.read(64 << 10)
+        if not chunk:
+            break
+        if len(chunk) >= max_bytes:
+            tail[:] = chunk[-max_bytes:]
+            truncated = True
+        else:
+            tail.extend(chunk)
+            overflow = len(tail) - max_bytes
+            if overflow > 0:
+                del tail[:overflow]
+                truncated = True
+        if max_line_bytes:
+            start = 0
+            while True:
+                newline = chunk.find(b"\n", start)
+                fragment = chunk[start:] if newline < 0 else chunk[start:newline]
+                if not dropping_line:
+                    remaining = max_line_bytes - len(line)
+                    line.extend(fragment[:remaining])
+                    if len(fragment) > remaining:
+                        dropping_line = True
+                if newline < 0:
+                    break
+                finish_line()
+                start = newline + 1
+    if line or dropping_line:
+        finish_line()
+    return {"data": bytes(tail), "truncated": truncated, "json_events": json_events}
+
+
+async def _capture_bounded(proc, profile: dict) -> tuple[dict, dict]:
+    stdout, stderr, _ = await asyncio.gather(
+        _drain_bounded(proc.stdout, profile["max_stdout_bytes"], profile["max_event_line_bytes"]),
+        _drain_bounded(proc.stderr, profile["max_stderr_bytes"]),
+        proc.wait(),
+    )
+    return stdout, stderr
+
+
+async def _finish_trial_process(proc, scope: _TrialCgroup, capture_task) -> tuple[dict, dict, dict]:
+    """Kill every cgroup descendant, reap pipes/process, and remove the trial scope."""
+    cleanup_error = None
+    stats = {}
+    try:
+        stats = await asyncio.to_thread(scope.destroy)
+    except Exception as exc:
+        cleanup_error = exc
+        if proc.returncode is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    await proc.wait()
+    stdout, stderr = await capture_task
+    if cleanup_error is not None:
+        raise cleanup_error
+    return stdout, stderr, stats
 
 
 def probe_bwrap() -> bool:
@@ -98,8 +583,7 @@ def build_bwrap_cmd(cmd: list[str], work: Path, home: Path, extra_ro_dirs: list[
     """Construct a bubblewrap command isolating filesystem visibility to system libs + this trial only."""
     bwrap = shutil.which("bwrap") or "bwrap"
     args = [bwrap, "--die-with-parent", "--unshare-pid", "--unshare-ipc"]
-    for sys_ro in ("/usr", "/bin", "/lib", "/lib64", "/sbin", "/etc/alternatives", "/etc/ssl", "/etc/ld.so.cache",
-                   "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/etc/passwd", "/etc/group", "/etc/hosts", "/etc/resolv.conf"):
+    for sys_ro in _SYSTEM_RO_PATHS:
         if os.path.exists(sys_ro):
             args += ["--ro-bind", sys_ro, sys_ro]
     # Expose only runtime tools & optional repo venvs read-only (NEVER runs/ or grader/!)
@@ -412,13 +896,16 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
                     harness_name="opencode", bin_override=None, keep_workdir=False, eval_fingerprint=None,
                     run_concurrency=None):
     r = cfg["rollout"]
+    profile = _resource_profile(cfg)
+    _validate_resource_budget(profile, run_concurrency or 1)
     iso = isolation_status(cfg)
     use_bwrap, ids = rollout_isolation(cfg)
     harness = get_harness(harness_name)
     binary = harness.resolve_bin(cfg, bin_override)
     await harness.warmup(binary, cfg)
 
-    tmp_parent = resolve_workdir_root(cfg)
+    tmp_parent = Path(resolve_workdir_root(cfg) or tempfile.gettempdir())
+    _require_tmpfs_workdir(tmp_parent, profile)
     root = Path(tempfile.mkdtemp(prefix=f"oca-{trial_id}-", dir=tmp_parent))
     work, home, original, protected_tests = await asyncio.to_thread(_setup_trial_fs, task, root, ids)
 
@@ -455,6 +942,17 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
             extra_ro.append(bin_prefix)
     exec_cmd = build_bwrap_cmd(cmd, work, home, extra_ro_dirs=extra_ro or None) if use_bwrap else cmd
 
+    io_paths = [Path(p) for p in (
+        *_SYSTEM_RO_PATHS, default_tools_dir(), default_swe_venvs_dir(), "/opt", "/usr/local",
+    ) if Path(p).exists()]
+    io_paths.extend([work, home, *extra_ro])
+    try:
+        scope = _get_cgroup_pool(profile, io_paths).trial(trial_id, io_paths)
+    except Exception:
+        if not keep_workdir:
+            shutil.rmtree(root, ignore_errors=True)
+        raise
+
     budget = {"max_model_calls": r["max_model_calls"], "max_output_tokens_per_trial": r["max_output_tokens_per_trial"]}
     safe_intercept = bool(r.get("safe_intercept", False))
     allow_requests_lib = (task.kind == "swe_verified" and "requests" in task.id.lower())
@@ -466,13 +964,9 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
     )
 
     def demote():
+        scope.attach_current_process()
+        _apply_rollout_rlimits(profile)
         os.setsid()
-        if os.name != "nt":
-            try:
-                import resource
-                resource.setrlimit(resource.RLIMIT_FSIZE, (32 << 20, 32 << 20))
-            except (ValueError, OSError):
-                pass
         if ids:
             os.setgroups([])
             os.setgid(ids[1])
@@ -480,30 +974,39 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
 
     started = time.time()
     timed_out = False
-    proc = await asyncio.create_subprocess_exec(
-        *exec_cmd, cwd=work, env=env,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        preexec_fn=None if os.name == "nt" else demote,
-    )
     try:
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=r["timeout_seconds"])
-    except asyncio.TimeoutError:
-        timed_out = True
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        stdout, stderr = await proc.communicate()
-    except asyncio.CancelledError:
-        # Cleanly reap child process group on Early-Cutoff straggler cancellation
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        try:
-            await proc.wait()
+            proc = await asyncio.create_subprocess_exec(
+                *exec_cmd, cwd=work, env=env,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                preexec_fn=demote,
+            )
         except Exception:
-            pass
+            await asyncio.to_thread(scope.destroy)
+            raise
+        capture_task = asyncio.create_task(_capture_bounded(proc, profile))
+        try:
+            await asyncio.wait_for(asyncio.shield(capture_task), timeout=r["timeout_seconds"])
+        except asyncio.TimeoutError:
+            timed_out = True
+        finish_task = asyncio.create_task(_finish_trial_process(proc, scope, capture_task))
+        stdout_capture, stderr_capture, cgroup_stats = await asyncio.shield(finish_task)
+    except asyncio.CancelledError:
+        # Cgroup cleanup reaches descendants that changed session or process group.
+        try:
+            if "proc" in locals() and "capture_task" in locals():
+                if "finish_task" in locals():
+                    await finish_task
+                else:
+                    await _finish_trial_process(proc, scope, capture_task)
+            else:
+                await asyncio.to_thread(scope.destroy)
+        finally:
+            proxy.trials.pop(route_id, None)
+            if not keep_workdir:
+                shutil.rmtree(root, ignore_errors=True)
+        raise
+    except Exception:
         proxy.trials.pop(route_id, None)
         if not keep_workdir:
             shutil.rmtree(root, ignore_errors=True)
@@ -545,13 +1048,6 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
         except (PatchExportError, OSError, subprocess.TimeoutExpired) as exc:
             patch_error = str(exc)
 
-    events = []
-    for line in stdout.decode(errors="replace").splitlines():
-        try:
-            events.append(json.loads(line))
-        except ValueError:
-            pass
-
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     record_path = out_dir / f"{trial_id}.json"
@@ -566,6 +1062,9 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
         "hack_flags": flags, "timed_out": timed_out, "exit_code": proc.returncode, "wall_s": round(wall, 2),
         "budget_exhausted": trial.exhausted, "n_calls": trial.calls, "n_policy_turns": len(policy_turns),
         "completion_tokens": trial.completion_tokens,
+        "resource_limits": cgroup_stats,
+        "stdout_truncated": stdout_capture["truncated"],
+        "stderr_truncated": stderr_capture["truncated"],
         "capture_ok": all(t.get("capture_ok") for t in policy_turns) and bool(policy_turns),
         "tool_calls": [c["function"]["name"] for t in policy_turns for c in (t.get("message") or {}).get("tool_calls") or []],
         "final_solution": final[:16000] if isinstance(final, str) else None,
@@ -573,8 +1072,8 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
         "patch_export_error": patch_error,
         "stripped_diagnostic_tests": stripped_diagnostic_tests,
         "protected_swe_violations": protected_swe_violations,
-        "stderr_tail": stderr.decode(errors="replace")[-3000:],
-        "n_events": len(events),
+        "stderr_tail": stderr_capture["data"].decode(errors="replace")[-3000:],
+        "n_events": stdout_capture["json_events"],
         "turns": trial.turns,
         "last_request_messages": trial.last_request_messages,
     }
@@ -624,6 +1123,7 @@ async def run_batch(proxy, jobs, out_dir, concurrency=None, cfg=CONFIG, on_done=
                     eval_fingerprint=None):
     """jobs: list of (task, model, seed, trial_id). Returns records in job order."""
     eff_conc = concurrency or cfg["rollout"]["concurrency"]
+    _validate_resource_budget(_resource_profile(cfg), eff_conc)
     sem = asyncio.Semaphore(eff_conc)
 
     async def one(job):

@@ -658,6 +658,32 @@ class TestOcaV5(unittest.TestCase):
                 rollout_isolation({"rollout": {"require_bwrap": True}})
             self.assertFalse(rollout_isolation({"rollout": {"require_bwrap": False}})[0])
 
+    def test_rollout_resource_profile_bounds_default_concurrency(self):
+        from oca import CONFIG
+        from oca.rollout import _resource_profile, _validate_resource_budget
+
+        profile = _resource_profile(CONFIG)
+        _validate_resource_budget(profile, CONFIG["rollout"]["concurrency"])
+        with self.assertRaisesRegex(RuntimeError, "exceeds aggregate memory budget"):
+            _validate_resource_budget(profile, CONFIG["rollout"]["concurrency"] + 1)
+        with self.assertRaisesRegex(RuntimeError, "requires a fail-closed"):
+            _resource_profile({"rollout": {}})
+
+    def test_rollout_pipe_capture_retains_bounded_tail(self):
+        from oca.rollout import _drain_bounded
+
+        async def capture():
+            stream = asyncio.StreamReader()
+            stream.feed_data(b"x" * 200 + b"\n{\"event\": true}\n")
+            stream.feed_eof()
+            return await _drain_bounded(stream, max_bytes=32, max_line_bytes=64)
+
+        result = asyncio.run(capture())
+        self.assertTrue(result["truncated"])
+        self.assertLessEqual(len(result["data"]), 32)
+        self.assertTrue(result["data"].endswith(b'{"event": true}\n'))
+        self.assertEqual(result["json_events"], 1)
+
     @unittest.skipUnless(HAS_TORCH, "torch required for LM-head integration check")
     def test_lm_head_chunk_gradients_match_full_trajectory_objective(self):
         import copy
