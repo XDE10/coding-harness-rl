@@ -1206,6 +1206,75 @@ class TestOcaV5(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Incomplete paired trials"):
                 suite_mean_delta([fake_report], "arm")
 
+    def test_eval_repo_infra_regrades_patch_and_never_resamples_invalid_artifacts(self):
+        from types import SimpleNamespace
+        from oca import CONFIG
+        from oca.eval import cached_eval_record, eval_arm
+        from oca.rollout import _collect_unified_diff
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base, work = root / "base", root / "work"
+            grader, arm_dir = root / "grader", root / "out" / "arm"
+            for directory in (base, work, grader / "tests_hidden", arm_dir):
+                directory.mkdir(parents=True)
+            (base / "calc.py").write_text("def mul(a, b):\n    return a + b\n", encoding="utf-8")
+            (work / "calc.py").write_text("def mul(a, b):\n    return a * b\n", encoding="utf-8")
+            (grader / "tests_hidden" / "test_calc.py").write_text(
+                "from calc import mul\ndef test_mul():\n    assert mul(3, 4) == 12\n", encoding="utf-8"
+            )
+
+            def task(task_id):
+                return SimpleNamespace(
+                    id=task_id, kind="repo_pytest", split="heldout", source="repo_fixture",
+                    task_dir=base, grader_dir=grader, venv_dir="",
+                )
+
+            def persist(task_id, **artifact):
+                trial_path = arm_dir / f"ev-arm-{task_id}-s101.json"
+                trial_path.write_text(json.dumps({
+                    "trial_id": trial_path.stem, "task_id": task_id, "kind": "repo_pytest",
+                    "seed": 101, "eval_fingerprint": "fp-repo-regrade", "run_concurrency": 4,
+                    "grade": {"status": "test_error", "detail": "grader_exception: interrupted"},
+                    "grade_infra_error": True, "reward": None, "hack_flags": [], "turns": [],
+                    **artifact,
+                }), encoding="utf-8")
+                return trial_path
+
+            applicable = task("repo-applicable")
+            persist(applicable.id, model_patch=_collect_unified_diff(applicable, work))
+            regraded = asyncio.run(eval_arm(
+                "http://127.0.0.1:9", 0, "arm", "eval-arm", [applicable], [101], root / "out", 4,
+                CONFIG, identity="fp-repo-regrade", harness_name="pi", expected_concurrency=4,
+            ))[0]
+            self.assertEqual(regraded["grade"]["status"], "pass")
+            self.assertFalse(regraded["grade_infra_error"])
+            self.assertTrue(regraded["regraded_from_persisted_artifact"])
+
+            unsupported = task("repo-unsupported")
+            persist(unsupported.id, model_patch="", patch_export_error="unsupported_file: crafted.sock")
+            terminal = asyncio.run(eval_arm(
+                "http://127.0.0.1:9", 0, "arm", "eval-arm", [unsupported], [101], root / "out", 4,
+                CONFIG, identity="fp-repo-regrade", harness_name="pi", expected_concurrency=4,
+            ))[0]
+            self.assertEqual(terminal["grade"]["status"], "fail")
+            self.assertIn("unsupported_file: crafted.sock", terminal["grade"]["detail"])
+            self.assertFalse(terminal["grade_infra_error"])
+
+            incomplete = task("repo-incomplete")
+            incomplete_path = persist(incomplete.id)
+            retained = asyncio.run(eval_arm(
+                "http://127.0.0.1:9", 0, "arm", "eval-arm", [incomplete], [101], root / "out", 4,
+                CONFIG, identity="fp-repo-regrade", harness_name="pi", expected_concurrency=4,
+            ))[0]
+            self.assertTrue(retained["grade_infra_error"])
+            self.assertIn("persisted_artifact_unavailable", retained["grade"]["detail"])
+            self.assertTrue(retained["regraded_from_persisted_artifact"])
+            self.assertTrue(retained["persisted_artifact_incomplete"])
+            self.assertIsNotNone(cached_eval_record(
+                incomplete_path, "fp-repo-regrade", incomplete.id, 101, expected_concurrency=4,
+            ))
+
     def test_gspo_stage1_raw_capture_failure_and_stage2_zero_adv_recenter(self):
         from types import SimpleNamespace
         from oca.train import collect_groups_early_cutoff, filter_gspo_groups_after_engine_gate
