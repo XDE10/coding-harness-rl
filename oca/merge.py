@@ -34,19 +34,31 @@ def _sanitize_adapter_config(cfg: dict, base_model_id: str | None = None) -> dic
 
 
 def _validate_lora_adapters(cfgs: list[dict], sds: list[dict]) -> list[str]:
-    """Validate bilateral target-module sets, A/B pairing, shapes, and supported scaling across adapters."""
+    """Validate bilateral target-module sets, A/B pairing, shapes, ranks, and supported scaling across adapters."""
     if not cfgs or len(cfgs) != len(sds):
         raise ValueError("Mismatched adapter configs and state dicts")
+    base_models = set()
     for idx, cfg in enumerate(cfgs):
         if cfg.get("use_rslora") or cfg.get("use_dora"):
             raise ValueError(f"Adapter #{idx} uses unsupported scaling mode (rslora/dora)")
-        if int(cfg.get("r", 0)) <= 0:
+        if cfg.get("rank_pattern") or cfg.get("alpha_pattern"):
+            raise ValueError(f"Adapter #{idx} uses unsupported per-module rank_pattern/alpha_pattern")
+        if cfg.get("fan_in_fan_out"):
+            raise ValueError(f"Adapter #{idx} uses unsupported fan_in_fan_out=True")
+        r = int(cfg.get("r", 0))
+        if r <= 0:
             raise ValueError(f"Adapter #{idx} has invalid LoRA rank: {cfg.get('r')!r}")
+        bm = _sanitize_adapter_config(cfg).get("base_model_name_or_path")
+        if bm:
+            base_models.add(bm)
+    if len(base_models) > 1:
+        raise ValueError(f"Incompatible base models across adapters: {sorted(base_models)}")
     ref_a = sorted({k.rsplit(".lora_", 1)[0] for k in sds[0] if ".lora_A." in k})
     ref_b = sorted({k.rsplit(".lora_", 1)[0] for k in sds[0] if ".lora_B." in k})
     if not ref_a or ref_a != ref_b:
         raise ValueError("Adapter #0 has unpaired or empty LoRA A/B modules")
-    for idx, sd in enumerate(sds[1:], start=1):
+    for idx, (cfg, sd) in enumerate(zip(cfgs, sds)):
+        r_cfg = int(cfg["r"])
         a_mods = sorted({k.rsplit(".lora_", 1)[0] for k in sd if ".lora_A." in k})
         b_mods = sorted({k.rsplit(".lora_", 1)[0] for k in sd if ".lora_B." in k})
         if a_mods != b_mods:
@@ -58,12 +70,12 @@ def _validate_lora_adapters(cfgs: list[dict], sds: list[dict]) -> list[str]:
         for pref in ref_a:
             a0, b0 = sds[0][f"{pref}.lora_A.weight"], sds[0][f"{pref}.lora_B.weight"]
             ai, bi = sd[f"{pref}.lora_A.weight"], sd[f"{pref}.lora_B.weight"]
-            if a0.ndim != 2 or b0.ndim != 2 or ai.ndim != 2 or bi.ndim != 2:
+            if ai.ndim != 2 or bi.ndim != 2:
                 raise ValueError(f"Non-2D LoRA tensor at {pref}")
+            if ai.shape[0] != r_cfg or bi.shape[1] != r_cfg:
+                raise ValueError(f"Adapter #{idx} tensor rank ({ai.shape[0]},{bi.shape[1]}) != config r={r_cfg} at {pref}")
             if a0.shape[1] != ai.shape[1] or b0.shape[0] != bi.shape[0]:
                 raise ValueError(f"Incompatible outer dimensions at {pref}: ({b0.shape[0]},{a0.shape[1]}) vs ({bi.shape[0]},{ai.shape[1]})")
-            if ai.shape[0] != bi.shape[1] or a0.shape[0] != b0.shape[1]:
-                raise ValueError(f"Mismatched inner LoRA rank dimensions at {pref}")
     return ref_a
 
 

@@ -35,13 +35,54 @@ SWE_GRADER_PROTOCOL_VERIFIED = "swe_verified_full_p2p_v2"
 SWE_GRADER_PROTOCOL_SMITH = "swe_smith_capped_p2p_v1"
 SWE_DEFAULT_WALL_TIMEOUT = 90
 SWE_DEFAULT_CPU_LIMIT = 90
+SMITH_DEFAULT_WALL_TIMEOUT = 60
+SMITH_DEFAULT_CPU_LIMIT = 60
 
-_PROTECTED_SWE_CONFIG_BASENAMES = frozenset({"conftest.py", "pytest.ini", "tox.ini", "setup.cfg"})
+_PROTECTED_SWE_CONFIG_BASENAMES = frozenset({"conftest.py", "pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml"})
 _PROTECTED_SWE_EXACT_PATHS = frozenset({"tests/runtests.py", "runtests.py"})
 
 
+def _is_test_tree_path(norm: str) -> bool:
+    parts = [p for p in norm.split("/") if p]
+    if not parts:
+        return False
+    if parts[0] in ("tests", "test"):
+        return True
+    return any(p in ("tests", "test") for p in parts[:-1])
+
+
+def resolve_swe_task_protocol(task, grade_cfg: dict | None = None, *, fallback_timeout: int | None = None) -> tuple[str, int, int]:
+    """Single canonical router for SWE-family tasks: returns (protocol, wall_timeout_s, cpu_limit_s).
+
+    Positively verifies task split, source, and `swe_spec.json` (`reverse_gold_patch`) so:
+    - Verified eval tasks use `swe_verified_full_p2p_v2` with unified build/run budgets (90s default).
+    - SWE-smith training tasks strictly preserve historical `swe_smith_capped_p2p_v1` and 60s budgets.
+    """
+    g = grade_cfg if grade_cfg is not None else (CONFIG.get("grade") or {})
+    spec_reverse = False
+    gdir = getattr(task, "grader_dir", None)
+    if gdir:
+        spec_p = Path(gdir) / "swe_spec.json"
+        if spec_p.is_file():
+            try:
+                spec_reverse = bool(json.loads(spec_p.read_text(encoding="utf-8")).get("reverse_gold_patch", False))
+            except ValueError:
+                spec_reverse = False
+    source = str(getattr(task, "source", "") or "")
+    tid = str(getattr(task, "id", "") or "")
+    split = str(getattr(task, "split", "") or "")
+    is_smith = spec_reverse or source.startswith("swe_smith") or tid.startswith("smith-") or split == "train"
+    is_verified = (not is_smith) and (split == "swe_verified" or source.startswith("swe_verified"))
+    if is_verified:
+        wall = int(g.get("swe_timeout_seconds") or max(int(fallback_timeout or 0), SWE_DEFAULT_WALL_TIMEOUT))
+        cpu = int(g.get("swe_cpu_seconds") or wall)
+        return SWE_GRADER_PROTOCOL_VERIFIED, wall, cpu
+    wall = int(max(int(fallback_timeout or 0), int(g.get("timeout_seconds") or SMITH_DEFAULT_WALL_TIMEOUT), SMITH_DEFAULT_WALL_TIMEOUT))
+    return SWE_GRADER_PROTOCOL_SMITH, wall, wall
+
+
 def resolve_swe_grade_budgets(grade_cfg: dict | None = None, *, fallback_timeout: int | None = None) -> tuple[int, int]:
-    """Resolve consistent (wall_timeout_s, cpu_limit_s) shared by subset build validation and runtime grading."""
+    """Resolve consistent (wall_timeout_s, cpu_limit_s) for Verified subset build validation and runtime grading."""
     g = grade_cfg if grade_cfg is not None else (CONFIG.get("grade") or {})
     wall = int(g.get("swe_timeout_seconds") or max(int(fallback_timeout or 0), SWE_DEFAULT_WALL_TIMEOUT))
     cpu = int(g.get("swe_cpu_seconds") or wall)
@@ -49,19 +90,26 @@ def resolve_swe_grade_budgets(grade_cfg: dict | None = None, *, fallback_timeout
 
 
 def is_swe_verified_eval_task(task) -> bool:
-    """True strictly for SWE-bench_Verified evaluation tasks (excludes SWE-smith training tasks sharing kind)."""
+    """True strictly for SWE-bench_Verified evaluation tasks (via single canonical protocol router)."""
     if getattr(task, "kind", "") != "swe_verified":
         return False
-    source = str(getattr(task, "source", "") or "")
-    tid = str(getattr(task, "id", "") or "")
-    split = str(getattr(task, "split", "") or "")
-    if source.startswith("swe_smith") or tid.startswith("smith-") or split == "train":
-        return False
-    return True
+    proto, _, _ = resolve_swe_task_protocol(task)
+    return proto == SWE_GRADER_PROTOCOL_VERIFIED
 
 
-def is_protected_swe_test_asset(rel_path: str, test_patch_touched: set[str] | None = None) -> bool:
-    """Return True if `rel_path` is a protected SWE-Verified grading/fixture/collection asset."""
+def is_protected_swe_test_asset(
+    rel_path: str,
+    test_patch_touched: set[str] | None = None,
+    *,
+    is_existing: bool = True,
+) -> bool:
+    """Return True if `rel_path` is a protected SWE-Verified grading/fixture/collection asset.
+
+    Protects:
+    - Any file touched by `test_patch.diff` (existing or created);
+    - Test collection/fixture configs (`conftest.py`, `pytest.ini`, `tox.ini`, `setup.cfg`, `pyproject.toml`, `tests/runtests.py`);
+    - Any EXISTING file inside a repository test tree (`tests/`, `test/`, `*/tests/`) against modification/deletion.
+    """
     norm = rel_path.replace("\\", "/").lstrip("./")
     if test_patch_touched and norm in test_patch_touched:
         return True
@@ -70,16 +118,20 @@ def is_protected_swe_test_asset(rel_path: str, test_patch_touched: set[str] | No
     base = norm.rsplit("/", 1)[-1].lower()
     if base in _PROTECTED_SWE_CONFIG_BASENAMES:
         return True
+    if is_existing and _is_test_tree_path(norm):
+        return True
     return False
 
 
 def is_diagnostic_new_test_file(rel_path: str, test_patch_touched: set[str] | None = None) -> bool:
-    """True for newly created diagnostic test files under tests/ that are NOT protected fixtures/configs."""
+    """True strictly for newly created non-protected diagnostic files inside test directories (`tests/`, `*/tests/`).
+
+    Never strips source modules outside test trees (e.g. `src/package/test_support.py`).
+    """
     norm = rel_path.replace("\\", "/").lstrip("./")
-    if is_protected_swe_test_asset(norm, test_patch_touched):
+    if is_protected_swe_test_asset(norm, test_patch_touched, is_existing=False):
         return False
-    parts = norm.split("/")
-    return "tests" in parts or parts[-1].startswith("test_")
+    return _is_test_tree_path(norm)
 
 
 def audit_gold_patch_protected_overlap(grader_dir: Path) -> list[str]:
@@ -92,7 +144,9 @@ def audit_gold_patch_protected_overlap(grader_dir: Path) -> list[str]:
     t_exist, t_created = extract_patch_touched_files(test_file.read_text(encoding="utf-8") if test_file.is_file() else "")
     touched = set(t_exist) | set(t_created)
     g_exist, g_created = extract_patch_touched_files(gold_file.read_text(encoding="utf-8"))
-    return sorted(p for p in (*g_exist, *g_created) if is_protected_swe_test_asset(p, touched))
+    overlaps = [p for p in g_exist if is_protected_swe_test_asset(p, touched, is_existing=True)]
+    overlaps.extend(p for p in g_created if is_protected_swe_test_asset(p, touched, is_existing=False))
+    return sorted(set(overlaps))
 
 # All 12 official SWE-bench Verified repos (used by SWE-smith loader to guarantee 0% repo leakage)
 SWE_VERIFIED_ALL_REPOS = frozenset({
@@ -335,7 +389,7 @@ def grade_swe_dir(
     grader_dir, work_dir = Path(grader_dir), Path(work_dir)
     spec_file = grader_dir / "swe_spec.json"
     if not spec_file.is_file():
-        return {"status": "test_error", "detail": "missing swe_spec.json",
+        return {"status": "test_error", "detail": "missing swe_spec.json", "grade_infra_error": True,
                 "passed": 0, "total": 0, "wall_seconds": round(time.monotonic() - started, 3)}
     spec = json.loads(spec_file.read_text(encoding="utf-8"))
     test_patch = (grader_dir / "test_patch.diff").read_text(encoding="utf-8") if (grader_dir / "test_patch.diff").is_file() else ""
@@ -371,13 +425,13 @@ def grade_swe_dir(
         if apply_gold and gold_patch:
             ok_g, err_g = apply_patch_in_dir(tmp_p, gold_patch, reverse=reverse_gold)
             if not ok_g:
-                return {"status": "test_error", "detail": f"gold patch failed: {err_g}",
+                return {"status": "test_error", "detail": f"gold patch failed: {err_g}", "grade_infra_error": True,
                         "swe_grader_protocol": grader_protocol,
                         "passed": 0, "total": 0, "wall_seconds": round(time.monotonic() - started, 3)}
         if test_patch:
             ok_t, err_t = apply_patch_in_dir(tmp_p, test_patch)
             if not ok_t:
-                return {"status": "test_error", "detail": f"test_patch failed: {err_t}",
+                return {"status": "test_error", "detail": f"test_patch failed: {err_t}", "grade_infra_error": True,
                         "swe_grader_protocol": grader_protocol,
                         "passed": 0, "total": 0, "wall_seconds": round(time.monotonic() - started, 3)}
 
@@ -416,7 +470,8 @@ def grade_swe_dir(
         if runner == "django_runtests":
             labels = spec.get("django_labels") or extract_django_test_labels(f2p + p2p, test_patch)
             if not labels:
-                return {"status": "test_error", "detail": "no django test labels",
+                return {"status": "test_error", "detail": "no django test labels", "grade_infra_error": True,
+                        "swe_grader_protocol": grader_protocol,
                         "passed": 0, "total": 0, "wall_seconds": round(time.monotonic() - started, 3)}
             cmd = [py_exe, "-B", "tests/runtests.py", "--verbosity=1", "--parallel=1", *labels]
         else:
@@ -424,14 +479,16 @@ def grade_swe_dir(
             regressions = p2p[:25] if spec.get("reverse_gold_patch") else p2p
             targets = list(dict.fromkeys([*f2p, *regressions]))
             if not targets:
-                return {"status": "test_error", "detail": "no pytest targets",
+                return {"status": "test_error", "detail": "no pytest targets", "grade_infra_error": True,
+                        "swe_grader_protocol": grader_protocol,
                         "passed": 0, "total": 0, "wall_seconds": round(time.monotonic() - started, 3)}
             # Handle bare function names (e.g. sympy/sympy uses `test_issue_11617` without file path)
             has_paths = any((".py" in t or "/" in t or "::" in t) for t in targets)
             if not has_paths:
                 test_files = spec.get("test_files") or extract_patch_py_files(test_patch)
                 if not test_files:
-                    return {"status": "test_error", "detail": "bare test names without test_files",
+                    return {"status": "test_error", "detail": "bare test names without test_files", "grade_infra_error": True,
+                            "swe_grader_protocol": grader_protocol,
                             "passed": 0, "total": 0, "wall_seconds": round(time.monotonic() - started, 3)}
                 bare_targets = targets[:30] if spec.get("reverse_gold_patch") else targets
                 k_expr = " or ".join(dict.fromkeys(t.split("[", 1)[0] for t in bare_targets))
@@ -608,13 +665,21 @@ def build_swe_verified_subset(
                     spec_p.write_text(json.dumps(sdoc, indent=2) + "\n", encoding="utf-8")
 
             # Hard verification gate: base MUST fail, gold MUST pass 100% under the same runtime budgets
+            # AND gold patch must pass the protected-test-asset audit + clean-base patch replay.
             wall_t, cpu_t = resolve_swe_grade_budgets()
+            gold_overlaps = audit_gold_patch_protected_overlap(gdir)
+            if gold_overlaps:
+                print(f"  [skip {iid}] gold patch touches protected test assets: {gold_overlaps}", flush=True)
+                shutil.rmtree(tdir, ignore_errors=True)
+                shutil.rmtree(gdir, ignore_errors=True)
+                continue
             res_base = grade_swe_dir(gdir, tdir, timeout=wall_t, cpu_limit=cpu_t, venv_dir=vdir, apply_gold=False)
             if res_base["status"] != "fail":
                 shutil.rmtree(tdir, ignore_errors=True)
                 shutil.rmtree(gdir, ignore_errors=True)
                 continue
-            res_gold = grade_swe_dir(gdir, tdir, timeout=wall_t, cpu_limit=cpu_t, venv_dir=vdir, apply_gold=True)
+            gold_text = (gdir / "gold_patch.diff").read_text(encoding="utf-8") if (gdir / "gold_patch.diff").is_file() else ""
+            res_gold = grade_swe_dir(gdir, tdir, timeout=wall_t, cpu_limit=cpu_t, venv_dir=vdir, model_patch=gold_text)
             if res_gold["status"] != "pass":
                 shutil.rmtree(tdir, ignore_errors=True)
                 shutil.rmtree(gdir, ignore_errors=True)

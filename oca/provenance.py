@@ -133,8 +133,26 @@ def task_identities(tasks) -> list[dict]:
 
 
 def _probe_harness_version(name: str, command: str) -> str:
+    cmd_path = Path(command)
+    if not cmd_path.is_file():
+        raise ValueError(f"{name} executable not found: {command!r}")
     if name == "mini_swe":
-        # mini-swe-agent v2.0.0 registers a Typer CLI without a `--version` flag; read installed package metadata.
+        # mini-swe-agent v2.0.0 registers a Typer CLI without a `--version` flag.
+        # Prefer querying the launcher's own Python interpreter (shebang) so version binds to the actual binary.
+        try:
+            first_line = cmd_path.read_text(encoding="utf-8", errors="ignore").splitlines()[0]
+        except (OSError, IndexError):
+            first_line = ""
+        if first_line.startswith("#!") and "python" in first_line.lower():
+            shebang_parts = first_line[2:].strip().split()
+            py_cmd = shebang_parts if shebang_parts else []
+            if py_cmd:
+                probe = subprocess.run(
+                    [*py_cmd, "-c", "from importlib.metadata import version; print(version('mini-swe-agent'))"],
+                    capture_output=True, text=True, timeout=15,
+                )
+                if probe.returncode == 0 and probe.stdout.strip():
+                    return probe.stdout.strip()
         try:
             return version("mini-swe-agent")
         except PackageNotFoundError as exc:
@@ -186,12 +204,15 @@ def engine_identity(
     enable_sleep_mode: bool | None = None,
     lora_mode: str = "runtime",
     static_loras: dict[str, str] | None = None,
+    enable_lora: bool | None = None,
 ) -> dict:
     train = cfg["train"]
     sleep_on = (role == "train") if enable_sleep_mode is None else bool(enable_sleep_mode)
+    lora_on = True if enable_lora is None else bool(enable_lora)
     return {
         "role": role,
         "enable_sleep_mode": sleep_on,
+        "enable_lora": lora_on,
         "lora_mode": lora_mode,
         "static_loras": dict(sorted((static_loras or {}).items())),
         "model": model, "served_name": cfg["model"]["served_name"],

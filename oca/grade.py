@@ -206,12 +206,37 @@ def grade_repo(grader_dir: Path, work_dir: Path, timeout: int = 15, tests_subdir
                    stdout_tail=out[-1500:], stderr=err)
 
 
+_GRADER_INFRA_DETAILS = (
+    "missing swe_spec.json",
+    "test_patch failed:",
+    "gold patch failed:",
+    "missing tests_hidden",
+    "missing work_dir",
+    "no django test labels",
+    "no pytest targets",
+    "bare test names without test_files",
+    "grader_exception:",
+)
+
+
+def is_grader_infra_verdict(verdict: dict | None) -> bool:
+    """True when a grade verdict reflects grader/harness infrastructure failure rather than model failure."""
+    if not isinstance(verdict, dict):
+        return True
+    if verdict.get("grade_infra_error"):
+        return True
+    if verdict.get("status") == "test_error":
+        detail = str(verdict.get("detail") or "")
+        return any(detail.startswith(pref) for pref in _GRADER_INFRA_DETAILS)
+    return False
+
+
 def grade_task(task, work_dir: Path, timeout: int = 15, *, cpu_limit: int | None = None,
                model_patch: str | None = None, grade_cfg: dict | None = None):
     kind = getattr(task, "kind", "single_file")
     if kind == "swe_verified":
-        from .benchmarks.swe_verified import grade_swe_workspace, resolve_swe_grade_budgets
-        wall_t, cpu_t = resolve_swe_grade_budgets(grade_cfg, fallback_timeout=timeout)
+        from .benchmarks.swe_verified import grade_swe_workspace, resolve_swe_task_protocol
+        _, wall_t, cpu_t = resolve_swe_task_protocol(task, grade_cfg, fallback_timeout=timeout)
         if cpu_limit is not None:
             cpu_t = cpu_limit
         return grade_swe_workspace(task, work_dir, timeout=wall_t, cpu_limit=cpu_t, model_patch=model_patch)

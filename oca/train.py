@@ -97,7 +97,8 @@ def build_vllm_serve_spec(
         raise ValueError("Evaluation engines must never enable vLLM sleep/dev control endpoints")
     max_lora_rank = max(64, int(t.get("max_lora_rank", 64)), int(t["rank"]))
     static_items = sorted((static_loras or {}).items())
-    max_loras = max(2, len(static_items)) if static_items else 2
+    # Eval executes one arm sequentially per batch; keep GPU per-batch LoRA slot count fixed at 2.
+    max_loras = 2
 
     env = dict(os.environ if base_env is None else base_env)
     # Strip control-plane env vars first so parent shell values never leak into evaluation servers.
@@ -124,8 +125,8 @@ def build_vllm_serve_spec(
     ]
     if sleep_on:
         cmd.append("--enable-sleep-mode")
-    if runtime_lora or static_items:
-        cmd += ["--enable-lora", "--max-lora-rank", str(max_lora_rank), "--max-loras", str(max_loras)]
+    # Always enable LoRA support with fixed --max-loras=2 so Base-only and Base+LoRA eval use identical serving kernel flags.
+    cmd += ["--enable-lora", "--max-lora-rank", str(max_lora_rank), "--max-loras", str(max_loras)]
     if static_items:
         cmd += ["--lora-modules", *(f"{alias}={Path(path).resolve()}" for alias, path in static_items)]
     if not is_local_model_dir(model_ref) and model_revision(cfg):
@@ -183,12 +184,19 @@ def ensure_vllm_running(
             break
         time.sleep(4)
         try:
-            st, _ = vllm_http(vllm_url, "/v1/models", timeout=3)
+            st, models = vllm_http(vllm_url, "/v1/models", timeout=3)
             if st == 200 and proc.poll() is None:
+                advertised = {m["id"] for m in (models.get("data") or [])} if isinstance(models, dict) else set()
+                missing = [alias for alias in (cfg["model"]["served_name"], *(static_loras or {})) if alias not in advertised]
+                if missing:
+                    proc.terminate()
+                    raise RuntimeError(f"vLLM at {vllm_url} became ready without expected models/aliases: {missing}")
                 if expected is not None:
                     marker.parent.mkdir(parents=True, exist_ok=True)
                     atomic_json(marker, {"pid": proc.pid, "fingerprint": expected})
                 return
+        except RuntimeError:
+            raise
         except Exception:
             pass
     raise RuntimeError(f"vLLM did not become ready on {vllm_url}; check {log_path}")
@@ -549,7 +557,12 @@ def filter_gspo_groups_after_engine_gate(
       the group if it collapses to all-pass/all-fail or <2 trajectories.
     """
     kept_trajs: list[list[dict]] = []
-    stats = {"engine_rejected_trajectories": 0, "engine_rejected_groups": 0, "recentered_groups": 0}
+    stats = {
+        "engine_rejected_trajectories": 0,
+        "engine_rejected_groups": 0,
+        "recentered_groups": 0,
+        "kept_groups": 0,
+    }
     for _tid, members in grouped_trajs:
         surviving: list[tuple[dict, list[dict]]] = []
         had_bad = False
@@ -561,8 +574,10 @@ def filter_gspo_groups_after_engine_gate(
                 had_bad = True
                 stats["engine_rejected_trajectories"] += 1
         if not had_bad:
+            stats["kept_groups"] += 1
             for _rec, segs in surviving:
-                kept_trajs.append(segs)
+                if segs and abs(float(segs[0]["adv"])) >= 1e-8:
+                    kept_trajs.append(segs)
             continue
         if reject_incomplete_group:
             stats["engine_rejected_groups"] += 1
@@ -572,12 +587,14 @@ def filter_gspo_groups_after_engine_gate(
             stats["engine_rejected_groups"] += 1
             continue
         stats["recentered_groups"] += 1
+        stats["kept_groups"] += 1
         adv_by_id = {id(r): float(a) for r, a, _ in recomputed}
         for rec, segs in surviving:
             new_adv = adv_by_id[id(rec)]
             for s in segs:
                 s["adv"] = new_adv
-            kept_trajs.append(segs)
+            if abs(new_adv) >= 1e-8:
+                kept_trajs.append(segs)
     return kept_trajs, stats
 
 
@@ -755,7 +772,7 @@ async def collect_groups_early_cutoff(
     cancelled = 0
     diag = diagnostics if diagnostics is not None else {}
     for k in ("zero_var_all_pass", "zero_var_all_fail", "capture_invalid_groups",
-              "over_ctx_trajectories", "incomplete_gspo_groups"):
+              "over_ctx_trajectories", "over_ctx_turns", "incomplete_gspo_groups"):
         diag.setdefault(k, 0)
 
     try:
@@ -770,23 +787,25 @@ async def collect_groups_early_cutoff(
                 except Exception:
                     continue
                 all_records.extend(recs)
+                raw_complete = len(recs) == group_size
                 valid_recs = [r for r in recs if r.get("reward") is not None and r.get("capture_ok")]
+                had_incomplete = (not raw_complete) or (len(valid_recs) < len(recs))
                 if max_seq is not None:
                     trainable_recs = []
-                    had_incomplete = False
                     for r in valid_recs:
                         ok_t, over_t = _record_is_complete_for_training(r, max_seq)
                         if over_t > 0:
                             diag["over_ctx_trajectories"] += 1
+                            diag["over_ctx_turns"] += over_t
                         if ok_t or not require_complete_turns:
                             trainable_recs.append(r)
                         else:
                             had_incomplete = True
-                    if require_complete_turns and had_incomplete and reject_incomplete_group:
-                        diag["incomplete_gspo_groups"] += 1
-                        zero_var += 1
-                        continue
                     valid_recs = trainable_recs
+                if require_complete_turns and had_incomplete and reject_incomplete_group:
+                    diag["incomplete_gspo_groups"] += 1
+                    zero_var += 1
+                    continue
 
                 if len(valid_recs) < 2:
                     diag["capture_invalid_groups"] += 1
@@ -1330,7 +1349,8 @@ def run_train(args, cfg: dict):
         for g_tid, adv_triples in admitted_groups:
             g_members: list[tuple[dict, list[dict]]] = []
             for rec, adv, turn_map in adv_triples:
-                if abs(adv) < 1e-8 and turn_map is None:
+                # For GSPO, keep zero-advantage members through Stage-2 engine-mismatch gating & recentering!
+                if loss_mode != "gspo" and abs(adv) < 1e-8 and turn_map is None:
                     continue
                 segs, st = pack_trajectory_segments(
                     rec["turns"], float(adv), max_seq=max_seq, enable_merge=prefix_merge, turn_advs=turn_map,
@@ -1358,7 +1378,12 @@ def run_train(args, cfg: dict):
         total_loss_val = 0.0
         grad_norms = []
         mb_executed = 0
-        gspo_gate_stats = {"engine_rejected_trajectories": 0, "engine_rejected_groups": 0, "recentered_groups": 0}
+        gspo_gate_stats = {
+            "engine_rejected_trajectories": 0,
+            "engine_rejected_groups": 0,
+            "recentered_groups": 0,
+            "kept_groups": len(grouped_trajs),
+        }
 
         if segments and total_tokens > 0:
             chunk_size = int(tcfg.get("lm_head_chunk_size", 512))
@@ -1485,6 +1510,7 @@ def run_train(args, cfg: dict):
             "loaded_alias": active_alias,
             "n_trials": len(valid_all),
             "admitted_groups": len(admitted_groups),
+            "trained_groups_after_stage2": gspo_gate_stats["kept_groups"] if loss_mode == "gspo" else len(admitted_groups),
             "zero_var_groups_dropped": zero_var,
             "group_rejection_breakdown": group_diag,
             "stragglers_cancelled": stragglers_cancelled,

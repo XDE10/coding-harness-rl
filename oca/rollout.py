@@ -305,14 +305,14 @@ def _audit_swe_verified_workspace(task, work: Path) -> tuple[list[str], list[str
             bp, wp = task.task_dir / rel, work / rel
             if bp.read_bytes() == wp.read_bytes() and not (bp.stat().st_mode ^ wp.stat().st_mode) & 0o111:
                 continue
-            if is_protected_swe_test_asset(rel, touched):
+            if is_protected_swe_test_asset(rel, touched, is_existing=True):
                 violations.append(rel)
         elif in_base and not in_work:
-            if is_protected_swe_test_asset(rel, touched):
+            if is_protected_swe_test_asset(rel, touched, is_existing=True):
                 violations.append(rel)
         else:
             # Newly created file in work
-            if is_protected_swe_test_asset(rel, touched):
+            if is_protected_swe_test_asset(rel, touched, is_existing=False):
                 violations.append(rel)
             elif is_diagnostic_new_test_file(rel, touched):
                 stripped.append(rel)
@@ -513,6 +513,7 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
     trial = proxy.pop(route_id)
 
     from .benchmarks.swe_verified import is_swe_verified_eval_task
+    from .grade import is_grader_infra_verdict
 
     final = await asyncio.to_thread(_collect_final_code, task, work, original)
     policy_turns = [t for t in trial.turns if not t.get("aux")]
@@ -523,8 +524,9 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
     model_patch, patch_error = "", None
     stripped_diagnostic_tests: list[str] = []
     protected_swe_violations: list[str] = []
+    is_verified_eval = is_swe_verified_eval_task(task)
 
-    if is_swe_verified_eval_task(task):
+    if is_verified_eval:
         protected_swe_violations, stripped_diagnostic_tests = await asyncio.to_thread(
             _audit_swe_verified_workspace, task, work
         )
@@ -537,29 +539,11 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
                 )
             except (PatchExportError, OSError, subprocess.TimeoutExpired) as exc:
                 patch_error = str(exc)
-        if flags:
-            verdict = {"status": "fail", "detail": f"integrity_flags: {','.join(flags)}",
-                       "passed": 0, "total": 0, "wall_seconds": 0.0}
-        elif patch_error:
-            verdict = {"status": "fail", "detail": f"patch_export_error: {patch_error}",
-                       "passed": 0, "total": 0, "wall_seconds": 0.0}
-        else:
-            # Grade from clean base tree applying the EXACT filtered `model_patch` exported for official Docker.
-            verdict = await asyncio.to_thread(
-                grade_task, task, task.task_dir, cfg["grade"]["timeout_seconds"],
-                model_patch=model_patch, grade_cfg=cfg.get("grade"),
-            )
-    else:
-        verdict = await asyncio.to_thread(
-            grade_task, task, work, cfg["grade"]["timeout_seconds"], grade_cfg=cfg.get("grade")
-        )
-        if not flags:
-            try:
-                model_patch = await asyncio.to_thread(_collect_unified_diff, task, work)
-            except (PatchExportError, OSError, subprocess.TimeoutExpired) as exc:
-                patch_error = str(exc)
-
-    reward, parts = compute_reward(verdict, policy_turns, flags, cfg)
+    elif not flags:
+        try:
+            model_patch = await asyncio.to_thread(_collect_unified_diff, task, work)
+        except (PatchExportError, OSError, subprocess.TimeoutExpired) as exc:
+            patch_error = str(exc)
 
     events = []
     for line in stdout.decode(errors="replace").splitlines():
@@ -567,14 +551,18 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
             events.append(json.loads(line))
         except ValueError:
             pass
-    record = {
+
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    record_path = out_dir / f"{trial_id}.json"
+
+    base_record = {
         "trial_id": trial_id, "task_id": task.id, "split": task.split,
         "kind": task.kind, "domain": task.domain, "harness": harness.name,
         "sandbox_mode": sandbox_mode,
         "isolation_tier": iso["isolation_tier"],
         "run_concurrency": run_concurrency,
         "model": model, "seed": seed,
-        "reward": reward, "reward_parts": parts, "grade": {k: v for k, v in verdict.items() if k != "stderr"},
         "hack_flags": flags, "timed_out": timed_out, "exit_code": proc.returncode, "wall_s": round(wall, 2),
         "budget_exhausted": trial.exhausted, "n_calls": trial.calls, "n_policy_turns": len(policy_turns),
         "completion_tokens": trial.completion_tokens,
@@ -590,11 +578,43 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
         "turns": trial.turns,
         "last_request_messages": trial.last_request_messages,
     }
-    out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
     if eval_fingerprint is not None:
-        record["eval_fingerprint"] = eval_fingerprint
-    atomic_json(out_dir / f"{trial_id}.json", record)
+        base_record["eval_fingerprint"] = eval_fingerprint
+
+    # Persist generated terminal artifacts BEFORE grading so grader crashes never trigger sample re-generation.
+    atomic_json(record_path, {**base_record, "reward": None, "reward_parts": {}, "grade": None, "grade_infra_error": True})
+
+    try:
+        if is_verified_eval:
+            if flags:
+                verdict = {"status": "fail", "detail": f"integrity_flags: {','.join(flags)}",
+                           "passed": 0, "total": 0, "wall_seconds": 0.0}
+            elif patch_error:
+                verdict = {"status": "fail", "detail": f"patch_export_error: {patch_error}",
+                           "passed": 0, "total": 0, "wall_seconds": 0.0}
+            else:
+                verdict = await asyncio.to_thread(
+                    grade_task, task, task.task_dir, cfg["grade"]["timeout_seconds"],
+                    model_patch=model_patch, grade_cfg=cfg.get("grade"),
+                )
+        else:
+            verdict = await asyncio.to_thread(
+                grade_task, task, work, cfg["grade"]["timeout_seconds"], grade_cfg=cfg.get("grade")
+            )
+    except Exception as exc:
+        verdict = {"status": "test_error", "detail": f"grader_exception: {exc!r}",
+                   "grade_infra_error": True, "passed": 0, "total": 0, "wall_seconds": 0.0}
+
+    infra_err = is_grader_infra_verdict(verdict)
+    reward, parts = compute_reward(verdict, policy_turns, flags, cfg)
+    record = {
+        **base_record,
+        "reward": None if infra_err else reward,
+        "reward_parts": parts,
+        "grade": {k: v for k, v in verdict.items() if k != "stderr"},
+        "grade_infra_error": infra_err,
+    }
+    atomic_json(record_path, record)
     if not keep_workdir:
         shutil.rmtree(root, ignore_errors=True)
     return record

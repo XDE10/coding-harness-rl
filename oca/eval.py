@@ -151,8 +151,13 @@ def summarize_arm(records: list[dict], seeds: list[int]) -> dict:
 
 
 def compare_arms(base_recs: list[dict], lora_recs: list[dict], seeds: list[int]) -> dict:
-    b_map = {(r["task_id"], r["seed"]): r for r in base_recs}
-    l_map = {(r["task_id"], r["seed"]): r for r in lora_recs}
+    from .grade import is_grader_infra_verdict
+
+    def _is_valid_terminal(r: dict) -> bool:
+        return not r.get("error") and not r.get("grade_infra_error") and not is_grader_infra_verdict(r.get("grade"))
+
+    b_map = {(r["task_id"], r["seed"]): r for r in base_recs if _is_valid_terminal(r)}
+    l_map = {(r["task_id"], r["seed"]): r for r in lora_recs if _is_valid_terminal(r)}
     keys = sorted(set(b_map) & set(l_map))
 
     wins = losses = both_pass = both_fail = 0
@@ -218,9 +223,14 @@ def compare_arms(base_recs: list[dict], lora_recs: list[dict], seeds: list[int])
                 "delta_pp": round(100.0 * (l_sub["pass_at_1"] - b_sub["pass_at_1"]), 2),
             }
 
+    lora_run_err = sum(1 for r in lora_recs if r.get("error"))
+    lora_grade_err = sum(1 for r in lora_recs if not r.get("error") and (r.get("grade_infra_error") or is_grader_infra_verdict(r.get("grade"))))
+
     return {
         "paired_trials": len(keys),
         "paired_tasks": len(by_task_delta),
+        "grader_infra_errors": lora_grade_err,
+        "missing_or_errored_trials": lora_run_err + lora_grade_err,
         "base": summarize_arm([b_map[k] for k in keys], seeds),
         "lora": summarize_arm([l_map[k] for k in keys], seeds),
         "delta_pass_at_1_pp": round(100.0 * delta_mean, 2),
@@ -276,60 +286,160 @@ def prediction_export_counts(records: list[dict]) -> dict:
     return dict(counts)
 
 
-def cached_eval_record(path: Path, identity: str, task_id: str, seed: int) -> dict | None:
+def cached_eval_record(
+    path: Path,
+    identity: str,
+    task_id: str,
+    seed: int,
+    *,
+    expected_concurrency: int | None = None,
+    allow_grade_infra_retry: bool = False,
+) -> dict | None:
     """Return a cached terminal evaluation record iff its identity and required terminal fields match.
 
     All valid terminal outcomes (pass, fail, `timed_out=True`, `budget_exhausted`) are preserved
-    identically so completed trials are never selectively re-rolled.
+    identically so completed trials are never selectively re-rolled. Grader infrastructure failures
+    (`grade_infra_error=True` / infra `test_error`) are NOT treated as completed model failures unless
+    `allow_grade_infra_retry=True` (used solely to re-grade a persisted patch without re-generation).
     """
+    from .grade import is_grader_infra_verdict
+
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
     except (FileNotFoundError, ValueError):
         return None
-    if (isinstance(record, dict) and record.get("eval_fingerprint") == identity
+    if not (isinstance(record, dict) and record.get("eval_fingerprint") == identity
             and record.get("trial_id") == path.stem and record.get("task_id") == task_id
             and record.get("seed") == seed and not record.get("error")
-            and isinstance(record.get("grade"), dict) and isinstance(record.get("turns"), list)):
-        return record
-    return None
+            and isinstance(record.get("turns"), list)):
+        return None
+    if expected_concurrency is not None and record.get("run_concurrency") != expected_concurrency:
+        return None
+    has_infra_grade = bool(record.get("grade_infra_error")) or is_grader_infra_verdict(record.get("grade"))
+    if has_infra_grade:
+        return record if allow_grade_infra_retry else None
+    if not isinstance(record.get("grade"), dict):
+        return None
+    return record
 
 
-def validate_eval_out_dir(out_dir: Path, run_core_fingerprint: str) -> None:
-    """Fail closed if `out_dir` already holds a manifest from a different evaluation run."""
+def _regrade_persisted_trial(path: Path, record: dict, task, cfg: dict) -> dict | None:
+    """Re-grade an existing trial whose generation finished cleanly but grading hit an infra error."""
+    from .benchmarks.swe_verified import is_swe_verified_eval_task
+    from .grade import grade_source, grade_task, is_grader_infra_verdict
+    from .provenance import atomic_json
+    from .reward import compute_reward
+
+    if is_swe_verified_eval_task(task):
+        if record.get("hack_flags") or record.get("patch_export_error"):
+            return None
+        verdict = grade_task(
+            task, task.task_dir, cfg["grade"]["timeout_seconds"],
+            model_patch=record.get("model_patch") or "", grade_cfg=cfg.get("grade"),
+        )
+    elif getattr(task, "kind", "") == "single_file" and isinstance(record.get("final_solution"), str):
+        verdict = grade_source(task.grader_dir, record["final_solution"], timeout=cfg["grade"]["timeout_seconds"])
+    else:
+        return None
+
+    infra_err = is_grader_infra_verdict(verdict)
+    policy_turns = [t for t in (record.get("turns") or []) if not t.get("aux")]
+    reward, parts = compute_reward(verdict, policy_turns, record.get("hack_flags") or [], cfg)
+    updated = {
+        **record,
+        "reward": None if infra_err else reward,
+        "reward_parts": parts,
+        "grade": {k: v for k, v in verdict.items() if k != "stderr"},
+        "grade_infra_error": infra_err,
+        "regraded_from_persisted_artifact": True,
+    }
+    atomic_json(path, updated)
+    return updated
+
+
+def validate_eval_out_dir(
+    out_dir: Path,
+    run_core_fingerprint: str,
+    *,
+    seeds: list[int] | None = None,
+    adapters: dict[str, str] | None = None,
+    base_dir: str | None = None,
+    requested_concurrency: int | None = None,
+    allow_mixed_concurrency: bool = False,
+) -> None:
+    """Fail closed if `out_dir` already holds artifacts or a manifest from a different evaluation run."""
     manifest_path = out_dir / "run_manifest.json"
     if not manifest_path.is_file():
+        if out_dir.is_dir():
+            existing_items = [p.name for p in out_dir.iterdir() if p.name != ".oca-run.lock"]
+            if existing_items:
+                raise ValueError(
+                    f"Output directory {out_dir} already contains artifacts without run_manifest.json "
+                    f"({existing_items[:4]}). Choose a fresh --out-dir."
+                )
         return
     existing = json.loads(manifest_path.read_text(encoding="utf-8"))
-    prev = existing.get("run_core_fingerprint")
-    if prev != run_core_fingerprint:
+    if existing.get("run_core_fingerprint") != run_core_fingerprint:
         raise ValueError(
             f"Output directory {out_dir} belongs to a different evaluation run. Choose a fresh --out-dir."
+        )
+    if seeds is not None and existing.get("seeds") != seeds:
+        raise ValueError(f"Output directory {out_dir} has different seeds ({existing.get('seeds')} vs {seeds}).")
+    if base_dir is not None and existing.get("base_dir") != base_dir:
+        raise ValueError(f"Output directory {out_dir} uses a different base_dir.")
+    if adapters is not None and existing.get("adapters") != adapters:
+        raise ValueError(
+            f"Output directory {out_dir} has a different adapter plan (refusing same-name weight swap or Holm family edit). "
+            "Use a fresh --out-dir with --base-dir."
+        )
+    if not allow_mixed_concurrency and existing.get("mixed_concurrency_allowed"):
+        raise ValueError(
+            f"Output directory {out_dir} already used --allow-mixed-concurrency and cannot be resumed in strict mode. "
+            "Pass --allow-mixed-concurrency or use a fresh --out-dir."
+        )
+    if (not allow_mixed_concurrency and requested_concurrency is not None
+            and existing.get("requested_concurrency") != requested_concurrency):
+        raise ValueError(
+            f"Output directory {out_dir} was started with concurrency={existing.get('requested_concurrency')}, "
+            f"not {requested_concurrency}. Pass --allow-mixed-concurrency for exploratory resume."
         )
 
 
 async def eval_arm(vllm_url: str, proxy_port: int, arm_name: str, served_model: str,
                    tasks: list, seeds: list[int], out_dir: Path, concurrency: int,
                    cfg: dict, *, identity: str, harness_name: str = "opencode",
-                   cache_only: bool = False) -> list[dict]:
+                   cache_only: bool = False, expected_concurrency: int | None = None) -> list[dict]:
     arm_dir = out_dir / arm_name
-    arm_dir.mkdir(parents=True, exist_ok=True)
+    if not cache_only:
+        arm_dir.mkdir(parents=True, exist_ok=True)
     jobs = []
     cached = {}
+    regraded = 0
     for t in tasks:
         for s in seeds:
             tid = f"ev-{arm_name}-{t.id}-s{s}"
             f = arm_dir / f"{tid}.json"
-            rec_c = cached_eval_record(f, identity, t.id, s)
+            rec_c = cached_eval_record(f, identity, t.id, s, expected_concurrency=expected_concurrency)
             if rec_c is not None:
                 cached[tid] = rec_c
                 continue
+            if not cache_only:
+                infra_rec = cached_eval_record(
+                    f, identity, t.id, s, expected_concurrency=expected_concurrency, allow_grade_infra_retry=True
+                )
+                if infra_rec is not None:
+                    fixed = await asyncio.to_thread(_regrade_persisted_trial, f, infra_rec, t, cfg)
+                    if fixed is not None:
+                        cached[tid] = fixed
+                        regraded += 1
+                        continue
             jobs.append((t, served_model, s, tid))
 
     if cache_only and jobs:
-        raise ValueError(f"--skip-base requires matching results for all tasks and seeds. "
-                         f"{len(jobs)} stale or missing in {arm_dir}.")
+        raise ValueError(f"Read-only cache requires matching valid results for all tasks and seeds. "
+                         f"{len(jobs)} stale, errored, or missing in {arm_dir}.")
     print(f"[eval:{harness_name}:{arm_name}] {len(tasks)} tasks x {len(seeds)} seeds = {len(tasks)*len(seeds)} "
-          f"({len(cached)} cached, {len(jobs)} to run)", flush=True)
+          f"({len(cached)} cached/{regraded} regraded, {len(jobs)} to run)", flush=True)
     if jobs:
         proxy = await CaptureProxy(
             vllm_url, cfg["rollout"], safe_intercept=bool(cfg["rollout"].get("safe_intercept", False))
@@ -353,10 +463,7 @@ async def eval_arm(vllm_url: str, proxy_port: int, arm_name: str, served_model: 
         for r in fresh:
             cached[r["trial_id"]] = r
 
-    recs_out = [cached[f"ev-{arm_name}-{t.id}-s{s}"] for t in tasks for s in seeds]
-    if any(r.get("kind") == "swe_verified" for r in recs_out):
-        export_swebench_predictions(recs_out, arm_name, out_dir, seeds)
-    return recs_out
+    return [cached[f"ev-{arm_name}-{t.id}-s{s}"] for t in tasks for s in seeds]
 
 
 def main():
@@ -388,16 +495,13 @@ def main():
 
 
 def run_eval(args, ap):
-    from .provenance import output_lock
-
-    if args.base_dir and args.base_dir.resolve() != args.out_dir.resolve():
-        with output_lock(args.base_dir):
-            return _run_eval(args, ap)
+    # External --base-dir is strictly read-only: never create lockfiles, directories, or exports inside it.
     return _run_eval(args, ap)
 
 
 def _run_eval(args, ap):
-    from .benchmarks.swe_verified import SWE_GRADER_PROTOCOL_VERIFIED, validate_frozen_subset
+    from .benchmarks.swe_verified import resolve_swe_task_protocol, validate_frozen_subset
+    from .grade import is_grader_infra_verdict
     from .provenance import (
         adapter_fingerprint, atomic_json, engine_identity, fingerprint, model_identity, runtime_identity, task_identities,
     )
@@ -429,6 +533,11 @@ def _run_eval(args, ap):
 
     rollout_isolation(cfg)
     iso = isolation_status(cfg)
+    if args.allow_runtime_lora and not iso["bwrap_netns_active"]:
+        raise ValueError(
+            "--allow-runtime-lora is disallowed when rollout shares the host network namespace "
+            f"({iso['isolation_tier']}). Use static --lora-modules (default) or run in a network-isolated host."
+        )
     runtime = runtime_identity(cfg, [args.harness])
     base_model = model_identity(cfg)
     adapters = {}
@@ -437,6 +546,7 @@ def _run_eval(args, ap):
         if not sep or not name or not name.replace("-", "").replace("_", "").isalnum() or name in (*adapters, "base", "base_thinking"):
             ap.error(f"Invalid, duplicate or reserved adapter name in {spec!r}")
         adapters[name] = (Path(path), adapter_fingerprint(Path(path)))
+    adapter_digests = {name: digest for name, (_, digest) in adapters.items()}
 
     lora_mode = "runtime" if args.allow_runtime_lora else "static"
     static_lora_paths = ({f"eval-{name}": cpath for name, (cpath, _) in adapters.items()}
@@ -448,27 +558,48 @@ def _run_eval(args, ap):
         role="eval", enable_sleep_mode=False, lora_mode=lora_mode, static_loras=static_lora_digests,
     )
     engine_for_cache = {k: v for k, v in engine.items() if k != "static_loras"}
-    swe_protocol = SWE_GRADER_PROTOCOL_VERIFIED if args.split == "swe_verified" else None
+    swe_protocols = sorted({resolve_swe_task_protocol(t, cfg.get("grade"))[0] for t in tasks if t.kind == "swe_verified"})
+    swe_protocol = swe_protocols[0] if len(swe_protocols) == 1 else (",".join(swe_protocols) if swe_protocols else None)
+    # Concurrency is intentionally excluded from trial identity (`run_core`) so `--allow-mixed-concurrency`
+    # can resume a strict-mode run without invalidating prior valid terminal records.
     run_core = {
         "schema": 2, "harness": args.harness, "split": args.split, "thinking": args.thinking,
         "config": cfg, "engine": engine_for_cache, "runtime": runtime, "isolation": iso,
         "swe_grader_protocol": swe_protocol,
         "tasks": task_identities(tasks),
     }
-    if not args.allow_mixed_concurrency:
-        run_core["concurrency"] = args.concurrency
     run_core_fp = fingerprint(run_core)
-
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-    validate_eval_out_dir(args.out_dir, run_core_fp)
 
     external_base = bool(args.base_dir and args.base_dir.resolve() != args.out_dir.resolve())
     base_root = args.base_dir or args.out_dir
+    base_dir_str = str(base_root.resolve())
     base_cache_only = bool(args.skip_base or external_base)
     base_arm = "base_thinking" if args.thinking else "base"
-    base_identity = fingerprint({"run": run_core, "adapter": None})
 
-    need_engine = (not base_cache_only) or bool(adapters)
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    validate_eval_out_dir(
+        args.out_dir, run_core_fp,
+        seeds=args.seeds, adapters=adapter_digests, base_dir=base_dir_str,
+        requested_concurrency=args.concurrency,
+        allow_mixed_concurrency=bool(args.allow_mixed_concurrency),
+    )
+
+    # Persist run_manifest.json BEFORE executing the first trial so interrupted runs lock the output plan.
+    manifest = {
+        **run_core,
+        "run_core_fingerprint": run_core_fp,
+        "base_dir": base_dir_str,
+        "requested_concurrency": args.concurrency,
+        "mixed_concurrency_allowed": bool(args.allow_mixed_concurrency),
+        "lora_mode": lora_mode,
+        "seeds": args.seeds,
+        "adapters": adapter_digests,
+    }
+    atomic_json(args.out_dir / "run_manifest.json", manifest)
+
+    base_identity = fingerprint({"run": run_core, "adapter": None})
+    expected_conc = None if args.allow_mixed_concurrency else args.concurrency
+
     if not base_cache_only:
         lock_grader_permissions()
         ensure_vllm_running(
@@ -480,9 +611,9 @@ def _run_eval(args, ap):
     base_recs = asyncio.run(eval_arm(
         args.vllm_url, args.proxy_port, base_arm, cfg["model"]["served_name"],
         tasks, args.seeds, base_root, args.concurrency, cfg, identity=base_identity,
-        harness_name=args.harness, cache_only=base_cache_only,
+        harness_name=args.harness, cache_only=base_cache_only, expected_concurrency=expected_conc,
     ))
-    if base_root != args.out_dir and args.split == "swe_verified":
+    if any(r.get("kind") == "swe_verified" for r in base_recs):
         export_swebench_predictions(base_recs, base_arm, args.out_dir, args.seeds)
     if base_cache_only and adapters:
         lock_grader_permissions()
@@ -497,10 +628,17 @@ def _run_eval(args, ap):
         c = Counter(str(r.get("run_concurrency", "unknown")) for r in recs)
         return dict(sorted(c.items()))
 
+    def _count_infra_issues(recs: list[dict]) -> tuple[int, int]:
+        run_err = sum(1 for r in recs if r.get("error"))
+        grade_err = sum(1 for r in recs if not r.get("error") and (r.get("grade_infra_error") or is_grader_infra_verdict(r.get("grade"))))
+        return run_err, grade_err
+
     expected_trials = len(tasks) * len(args.seeds)
-    base_missing = expected_trials - sum(1 for r in base_recs if not r.get("error"))
+    base_run_err, base_grade_err = _count_infra_issues(base_recs)
+    base_missing = base_run_err + base_grade_err
     if base_missing > 0:
-        print(f"[eval WARNING] base arm has {base_missing}/{expected_trials} errored/missing trials!", flush=True)
+        print(f"[eval WARNING] base arm has {base_missing}/{expected_trials} errored/grader-infra trials "
+              f"(run_err={base_run_err}, grade_infra={base_grade_err})!", flush=True)
 
     base_by_key = {(r["task_id"], r["seed"]): r for r in base_recs}
     report = {
@@ -511,11 +649,13 @@ def _run_eval(args, ap):
         "mixed_concurrency_allowed": bool(args.allow_mixed_concurrency),
         "base_concurrency_counts": _conc_counts(base_recs),
         "base_missing_or_errored": base_missing,
-        "base_summary": summarize_arm(base_recs, args.seeds), "comparisons": {},
+        "base_grader_infra_errors": base_grade_err,
+        "base_summary": summarize_arm([r for r in base_recs if not r.get("error") and not r.get("grade_infra_error") and not is_grader_infra_verdict(r.get("grade"))], args.seeds),
+        "comparisons": {},
         "base_fingerprint": base_identity,
         "base_model_identity": base_model,
         "base_arm": base_arm,
-        "base_dir": str(base_root.resolve()),
+        "base_dir": base_dir_str,
         "base_prediction_export": prediction_export_counts(base_recs),
     }
 
@@ -529,12 +669,18 @@ def _run_eval(args, ap):
         lora_recs = asyncio.run(eval_arm(
             args.vllm_url, args.proxy_port, name, alias, tasks, args.seeds,
             args.out_dir, args.concurrency, cfg, identity=identity, harness_name=args.harness,
+            expected_concurrency=expected_conc,
         ))
-        arm_missing = expected_trials - sum(1 for r in lora_recs if not r.get("error"))
+        if any(r.get("kind") == "swe_verified" for r in lora_recs):
+            export_swebench_predictions(lora_recs, name, args.out_dir, args.seeds)
+        arm_run_err, arm_grade_err = _count_infra_issues(lora_recs)
+        arm_missing = arm_run_err + arm_grade_err
         if arm_missing > 0:
-            print(f"[eval WARNING] arm '{name}' has {arm_missing}/{expected_trials} errored/missing trials!", flush=True)
+            print(f"[eval WARNING] arm '{name}' has {arm_missing}/{expected_trials} errored/grader-infra trials "
+                  f"(run_err={arm_run_err}, grade_infra={arm_grade_err})!", flush=True)
         comp = compare_arms(base_recs, lora_recs, args.seeds)
         comp["missing_or_errored_trials"] = arm_missing
+        comp["grader_infra_errors"] = arm_grade_err
         comp["fingerprint"] = identity
         comp["adapter_sha256"] = digest
         comp["concurrency_counts"] = _conc_counts(lora_recs)
@@ -555,17 +701,7 @@ def _run_eval(args, ap):
         report["comparisons"][k]["holm_bonferroni_p_adj"] = adj_p
 
     out_file = args.out_dir / "eval_report.json"
-    manifest = {
-        **run_core,
-        "run_core_fingerprint": run_core_fp,
-        "requested_concurrency": args.concurrency,
-        "mixed_concurrency_allowed": bool(args.allow_mixed_concurrency),
-        "lora_mode": lora_mode,
-        "seeds": args.seeds,
-        "adapters": {name: digest for name, (_, digest) in adapters.items()},
-    }
     report["manifest_fingerprint"] = fingerprint(manifest)
-    atomic_json(args.out_dir / "run_manifest.json", manifest)
     atomic_json(out_file, report)
     print(f"\nSaved full evaluation report to {out_file}", flush=True)
 

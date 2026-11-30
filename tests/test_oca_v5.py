@@ -569,14 +569,14 @@ class TestOcaV5(unittest.TestCase):
                                             identity=identity, cache_only=True))
 
             rec.write_text(json.dumps(trial), encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "stale or missing"):
+            with self.assertRaisesRegex(ValueError, r"stale.*missing"):
                 cached(identity)
             rec.write_text(json.dumps({**trial, "eval_fingerprint": identity}), encoding="utf-8")
             self.assertEqual(cached(identity)[0]["eval_fingerprint"], identity)
             weights.write_bytes(b"new")
-            with self.assertRaisesRegex(ValueError, "stale or missing"):
+            with self.assertRaisesRegex(ValueError, r"stale.*missing"):
                 cached(fingerprint(["opencode", tree_fingerprint(adapter)]))
-            with self.assertRaisesRegex(ValueError, "stale or missing"):
+            with self.assertRaisesRegex(ValueError, r"stale.*missing"):
                 cached(fingerprint(["pi", tree_fingerprint(adapter)]))
 
     def test_frozen_training_pool_requires_exact_ids(self):
@@ -742,11 +742,14 @@ class TestOcaV5(unittest.TestCase):
         from oca.provenance import _NON_EXEC_MODULES, _probe_harness_version, tree_fingerprint
         from oca.proxy import CaptureProxy
 
-        with patch("oca.provenance.version", return_value="2.0.0") as mock_ver, \
-             patch("oca.provenance.subprocess.run") as mock_run:
-            self.assertEqual(_probe_harness_version("mini_swe", "/usr/local/bin/mini"), "2.0.0")
-            mock_ver.assert_called_once_with("mini-swe-agent")
-            mock_run.assert_not_called()
+        with tempfile.TemporaryDirectory() as td_bin:
+            fake_mini = Path(td_bin) / "mini"
+            fake_mini.write_text("#!/bin/sh\necho mini\n", encoding="utf-8")
+            with patch("oca.provenance.version", return_value="2.0.0") as mock_ver, \
+                 patch("oca.provenance.subprocess.run") as mock_run:
+                self.assertEqual(_probe_harness_version("mini_swe", str(fake_mini)), "2.0.0")
+                mock_ver.assert_called_once_with("mini-swe-agent")
+                mock_run.assert_not_called()
 
         with tempfile.TemporaryDirectory() as td:
             pkg = Path(td)
@@ -980,6 +983,356 @@ class TestOcaV5(unittest.TestCase):
         sd2_bad_shape = {"m1.lora_A.weight": np.zeros((4, 9)), "m1.lora_B.weight": np.zeros((6, 4))}
         with self.assertRaisesRegex(ValueError, "Incompatible outer dimensions"):
             _validate_lora_adapters([cfg, cfg], [sd1, sd2_bad_shape])
+        # R7 hardening: inner rank vs config['r'], unsupported keys, base model mismatch
+        with self.assertRaisesRegex(ValueError, "!= config r="):
+            _validate_lora_adapters([{"r": 8, "lora_alpha": 16}, {"r": 8, "lora_alpha": 16}], [sd1, sd1])
+        with self.assertRaisesRegex(ValueError, "rank_pattern"):
+            _validate_lora_adapters([{**cfg, "rank_pattern": {"m1": 4}}, cfg], [sd1, sd1])
+        with self.assertRaisesRegex(ValueError, "fan_in_fan_out"):
+            _validate_lora_adapters([{**cfg, "fan_in_fan_out": True}, cfg], [sd1, sd1])
+        with self.assertRaisesRegex(ValueError, "Incompatible base models"):
+            _validate_lora_adapters(
+                [{**cfg, "base_model_name_or_path": "Qwen/Qwen3.5-9B"},
+                 {**cfg, "base_model_name_or_path": "meta-llama/Llama-3-8B"}],
+                [sd1, sd1],
+            )
+        # Equivalent sanitized local path vs HF id is accepted
+        self.assertEqual(
+            _validate_lora_adapters(
+                [{**cfg, "base_model_name_or_path": "Qwen/Qwen3.5-9B"},
+                 {**cfg, "base_model_name_or_path": "/cache/models/qwen35-9b"}],
+                [sd1, sd1],
+            ),
+            ["m1"],
+        )
+
+    def test_eval_entry_readonly_base_mixed_resume_and_guards(self):
+        import argparse
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import oca.eval as ev
+        import oca.provenance as prov
+        import oca.rollout as rollout_mod
+        from oca import CONFIG
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tdir = root / "task_base"
+            gdir = root / "task_grader"
+            tdir.mkdir()
+            gdir.mkdir()
+            (tdir / "solution.py").write_text("def f(): return 1\n", encoding="utf-8")
+            (gdir / "test_solution.py").write_text("def test_ok(): assert True\n", encoding="utf-8")
+            fake_task = SimpleNamespace(
+                id="demo_t1", kind="single_file", source="v3", split="heldout",
+                task_dir=tdir, grader_dir=gdir, domain="algo", venv_dir=None,
+            )
+            adapter_a = root / "adapter_a"
+            adapter_a.mkdir()
+            (adapter_a / "adapter_config.json").write_text(json.dumps({"r": 4, "lora_alpha": 8}), encoding="utf-8")
+            (adapter_a / "adapter_model.safetensors").write_bytes(b"weights-v1")
+
+            run_batch_calls = []
+
+            class _FakeProxy:
+                def __init__(self, *a, **kw):
+                    pass
+                async def start(self, port=0):
+                    return self
+                async def close(self):
+                    pass
+
+            async def _fake_run_batch(proxy, jobs, arm_dir, *, concurrency, cfg, on_done=None,
+                                      harness_name="opencode", eval_fingerprint=None, **kw):
+                run_batch_calls.append((arm_dir.name, concurrency, len(jobs)))
+                out = []
+                for task, model, seed, tid in jobs:
+                    rec = {
+                        "trial_id": tid, "task_id": task.id, "kind": task.kind, "source": task.source,
+                        "seed": seed, "model": model, "harness": harness_name,
+                        "eval_fingerprint": eval_fingerprint, "run_concurrency": concurrency,
+                        "grade": {"status": "pass", "passed": 1, "total": 1},
+                        "reward": 1.0, "hack_flags": [], "timed_out": False, "wall_s": 0.1,
+                        "turns": [], "n_turns": 1, "total_completion_tokens": 10,
+                        "final_solution": "def f(): return 1\n",
+                    }
+                    (arm_dir / f"{tid}.json").write_text(json.dumps(rec), encoding="utf-8")
+                    out.append(rec)
+                return out
+
+            def _mk_args(out_dir, *, base_dir=None, lora=(), concurrency=8,
+                         allow_mixed=False, allow_runtime=False, skip_base=False):
+                return SimpleNamespace(
+                    config=None, out_dir=out_dir, harness="pi", split="heldout", kind="",
+                    source_filter="", seeds=[101], thinking=False, max_output_per_call=0,
+                    skip_base=skip_base, base_dir=base_dir, lora=list(lora),
+                    vllm_url="http://127.0.0.1:8000", proxy_port=8105, concurrency=concurrency,
+                    allow_mixed_concurrency=allow_mixed, allow_runtime_lora=allow_runtime,
+                )
+
+            iso_mount = {"isolation_tier": "bwrap_mount_only", "bwrap_netns_active": False, "unshare_net_probe": False}
+            fake_rt = {"packages": {"vllm": "0.17.0"}, "gpu": ["GPU0"], "harnesses": {"pi": "0.73.1"}}
+            fake_mi = {"repo": "Qwen/Qwen3.5-9B", "revision": "a" * 40}
+
+            with patch.object(ev, "load", return_value=[fake_task]), \
+                 patch.object(rollout_mod, "rollout_isolation", return_value="bwrap_mount_only"), \
+                 patch.object(rollout_mod, "isolation_status", return_value=iso_mount), \
+                 patch.object(prov, "runtime_identity", return_value=fake_rt), \
+                 patch.object(prov, "model_identity", return_value=fake_mi), \
+                 patch.object(ev, "lock_grader_permissions"), \
+                 patch.object(ev, "ensure_vllm_running"), \
+                 patch.object(ev, "CaptureProxy", _FakeProxy), \
+                 patch.object(ev, "run_batch", side_effect=_fake_run_batch):
+                ap = argparse.ArgumentParser()
+
+                # 1. Runtime LoRA is blocked under bwrap_mount_only (shared loopback netns)
+                with self.assertRaisesRegex(ValueError, "allow-runtime-lora is disallowed"):
+                    ev.run_eval(_mk_args(root / "bad_rt", allow_runtime=True), ap)
+
+                # 2. Non-empty out_dir without run_manifest.json fails closed
+                dirty_dir = root / "dirty_out"
+                dirty_dir.mkdir()
+                (dirty_dir / "stray.json").write_text("{}", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "without run_manifest.json"):
+                    ev.run_eval(_mk_args(dirty_dir), ap)
+
+                # 3. Clean strict base run at concurrency=8
+                base_out = root / "base_run"
+                ev.run_eval(_mk_args(base_out, concurrency=8), ap)
+                self.assertTrue((base_out / "run_manifest.json").is_file())
+                self.assertEqual(len(run_batch_calls), 1)
+                base_snapshot = sorted((str(p.relative_to(base_out)), p.stat().st_mtime_ns)
+                                       for p in base_out.rglob("*"))
+
+                # 4. External --base-dir run is 100% read-only (0 files/locks written into base_out)
+                lora_out = root / "lora_run"
+                ev.run_eval(_mk_args(lora_out, base_dir=base_out, lora=[f"soup={adapter_a}"], concurrency=8), ap)
+                base_snapshot_after = sorted((str(p.relative_to(base_out)), p.stat().st_mtime_ns)
+                                             for p in base_out.rglob("*"))
+                self.assertEqual(base_snapshot, base_snapshot_after)
+                self.assertFalse((base_out / ".oca-run.lock").exists())
+
+                # 5. External --base-dir with missing cache fails closed cleanly
+                empty_base = root / "empty_base"
+                empty_base.mkdir()
+                with self.assertRaisesRegex(ValueError, "Read-only cache requires"):
+                    ev.run_eval(_mk_args(root / "missing_base_out", base_dir=empty_base, concurrency=8), ap)
+
+                # 6. Strict -> different concurrency without flag fails closed
+                with self.assertRaisesRegex(ValueError, "started with concurrency=8"):
+                    ev.run_eval(_mk_args(lora_out, base_dir=base_out, lora=[f"soup={adapter_a}"],
+                                         concurrency=4, allow_mixed=False), ap)
+
+                # 7. Strict -> --allow-mixed-concurrency seamlessly reuses strict-mode cache (0 new run_batch calls!)
+                calls_before = len(run_batch_calls)
+                ev.run_eval(_mk_args(lora_out, base_dir=base_out, lora=[f"soup={adapter_a}"],
+                                     concurrency=4, allow_mixed=True), ap)
+                self.assertEqual(len(run_batch_calls), calls_before)
+                # Once mixed, dropping --allow-mixed-concurrency is rejected (monotonic)
+                with self.assertRaisesRegex(ValueError, "cannot be resumed in strict mode"):
+                    ev.run_eval(_mk_args(lora_out, base_dir=base_out, lora=[f"soup={adapter_a}"],
+                                         concurrency=4, allow_mixed=False), ap)
+
+                # 8. Same-name adapter weight swap inside existing out_dir is rejected
+                (adapter_a / "adapter_model.safetensors").write_bytes(b"weights-v2-swapped")
+                with self.assertRaisesRegex(ValueError, "different adapter plan"):
+                    ev.run_eval(_mk_args(lora_out, base_dir=base_out, lora=[f"soup={adapter_a}"],
+                                         concurrency=4, allow_mixed=True), ap)
+
+    def test_eval_grader_infra_regrade_and_compare_arms_exclusion(self):
+        from types import SimpleNamespace
+        from oca import CONFIG
+        from oca.compare_suites import suite_mean_delta
+        from oca.eval import compare_arms, eval_arm
+        from oca.rollout import _collect_unified_diff
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base, work, grader, out_dir = root / "base", root / "work", root / "grader", root / "out"
+            for d in (base / "tests", work / "tests", grader, out_dir / "arm"):
+                d.mkdir(parents=True)
+            (base / "calc.py").write_text("def mul(a, b):\n    return a + b\n", encoding="utf-8")
+            (base / "tests" / "test_calc.py").write_text(
+                "from calc import mul\ndef test_mul():\n    assert mul(3, 4) == 12\n", encoding="utf-8"
+            )
+            (work / "calc.py").write_text("def mul(a, b):\n    return a * b\n", encoding="utf-8")
+            (work / "tests" / "test_calc.py").write_text(
+                "from calc import mul\ndef test_mul():\n    assert mul(3, 4) == 12\n", encoding="utf-8"
+            )
+            (grader / "swe_spec.json").write_text(json.dumps({
+                "fail_to_pass": ["tests/test_calc.py::test_mul"], "pass_to_pass": [],
+            }), encoding="utf-8")
+
+            task = SimpleNamespace(
+                id="demo__calc-1", kind="swe_verified", source="swe_verified_v1",
+                split="swe_verified", task_dir=base, grader_dir=grader,
+            )
+            patch_text = _collect_unified_diff(task, work)
+            trial_path = out_dir / "arm" / "ev-arm-demo__calc-1-s101.json"
+            trial_path.write_text(json.dumps({
+                "trial_id": trial_path.stem, "task_id": task.id, "kind": "swe_verified",
+                "seed": 101, "eval_fingerprint": "fp-regrade", "run_concurrency": 4,
+                "grade": {"status": "error", "error": "grader crash", "grade_infra_error": True},
+                "grade_infra_error": True, "reward": None, "hack_flags": [], "turns": [],
+                "model_patch": patch_text, "timed_out": False, "wall_s": 1.0,
+            }), encoding="utf-8")
+
+            # eval_arm re-grades persisted model_patch in place WITHOUT invoking vLLM/CaptureProxy
+            recs = asyncio.run(eval_arm(
+                "http://127.0.0.1:9", 0, "arm", "eval-arm", [task], [101], out_dir, 4,
+                CONFIG, identity="fp-regrade", harness_name="pi", expected_concurrency=4,
+            ))
+            self.assertEqual(len(recs), 1)
+            self.assertFalse(recs[0]["grade_infra_error"])
+            self.assertTrue(recs[0]["regraded_from_persisted_artifact"])
+            self.assertEqual(recs[0]["grade"]["status"], "pass")
+            self.assertGreater(recs[0]["reward"], 0.9)
+
+            # Unresolved grade_infra_error is excluded from compare_arms paired stats and rejected by compare_suites
+            b_rec = {"task_id": "t1", "seed": 101, "kind": "swe_verified", "grade": {"status": "fail"},
+                     "hack_flags": [], "wall_s": 1.0, "n_turns": 1, "total_completion_tokens": 10}
+            l_err = {"task_id": "t1", "seed": 101, "kind": "swe_verified",
+                     "grade": {"status": "error", "grade_infra_error": True}, "grade_infra_error": True,
+                     "hack_flags": [], "wall_s": 1.0, "n_turns": 1, "total_completion_tokens": 10}
+            cmp = compare_arms([b_rec], [l_err], [101])
+            self.assertEqual(cmp["paired_trials"], 0)
+            self.assertEqual(cmp["grader_infra_errors"], 1)
+            self.assertEqual(cmp["missing_or_errored_trials"], 1)
+            fake_report = {
+                "split": "swe_verified", "harness": "pi", "expected_trials": 1,
+                "base_missing_or_errored": 0, "base_model_identity": {"repo": "m"},
+                "comparisons": {"arm": {**cmp, "adapter_sha256": "abc"}},
+            }
+            with self.assertRaisesRegex(ValueError, "Incomplete paired trials"):
+                suite_mean_delta([fake_report], "arm")
+
+    def test_gspo_stage1_raw_capture_failure_and_stage2_zero_adv_recenter(self):
+        from types import SimpleNamespace
+        from oca.train import collect_groups_early_cutoff, filter_gspo_groups_after_engine_gate
+
+        def _rec(tid, reward, status, capture_ok=True):
+            return {
+                "trial_id": tid, "task_id": "t1", "reward": reward, "capture_ok": capture_ok,
+                "grade": {"status": status}, "hack_flags": [],
+                "turns": [{"call_index": 0, "aux": False, "capture_ok": capture_ok,
+                           "prompt_token_ids": [1, 2], "completion_token_ids": [3, 4],
+                           "per_token_logps": [-0.1, -0.2]}],
+            }
+
+        # Stage 1: 1/4 capture_ok=False must reject the entire group in strict GSPO mode
+        async def _run():
+            recs = [_rec("g0", 1.0, "pass", True), _rec("g1", 0.0, "fail", True),
+                    _rec("g2", 1.0, "pass", True), _rec("g3", 0.0, "fail", False)]
+            diag = {}
+            adm, _, zv, _ = await collect_groups_early_cutoff(
+                [SimpleNamespace(id="t1")], 1, 4, lambda _t, g: asyncio.sleep(0, result=recs[g]),
+                {"adv_mode": "dr_grpo", "filter_same_correctness": True, "dynamic_sampling": True},
+                early_cutoff=False, max_seq=100, require_complete_turns=True, reject_incomplete_group=True,
+                diagnostics=diag,
+            )
+            self.assertEqual(adm, [])
+            self.assertEqual(zv, 1)
+            self.assertEqual(diag["incomplete_gspo_groups"], 1)
+
+        asyncio.run(_run())
+
+        # Stage 2: zero-advantage middle members [1.0, 0.5, 0.5, 0.0] stay alive through Stage 2 and recenter cleanly
+        clean = lambda adv: [{"target_ids": [3, 4], "hf_old_lp": [-0.1, -0.2], "old_logps": [-0.1, -0.2], "adv": adv}]
+        bad = lambda adv: [{"target_ids": [3, 4], "hf_old_lp": [-9.0, -0.2], "old_logps": [-0.1, -0.2], "adv": adv}]
+        group = ("t1", [
+            (_rec("m1", 1.0, "pass"), clean(0.5)),
+            (_rec("m2", 0.5, "fail"), clean(0.0)),   # initially zero advantage!
+            (_rec("m3", 0.5, "fail"), clean(0.0)),   # initially zero advantage!
+            (_rec("m4", 0.0, "fail"), bad(-0.5)),    # fails Stage-2 engine mismatch gate
+        ])
+        adv_kw = {"adv_mode": "dr_grpo", "filter_same_correctness": True, "dynamic_sampling": True}
+        kept, st = filter_gspo_groups_after_engine_gate([group], {}, adv_kw, reject_incomplete_group=False)
+        self.assertEqual(st["kept_groups"], 1)
+        self.assertEqual(st["recentered_groups"], 1)
+        self.assertEqual(len(kept), 3)
+        advs = sorted(round(traj[0]["adv"], 4) for traj in kept)
+        self.assertEqual(advs, [-0.1667, -0.1667, 0.3333])
+
+    def test_swe_verified_real_test_patch_protection_and_protocol_router(self):
+        from types import SimpleNamespace
+        from oca.benchmarks.swe_verified import (
+            audit_gold_patch_protected_overlap,
+            grade_swe_dir,
+            resolve_swe_task_protocol,
+        )
+        from oca.grade import is_grader_infra_verdict
+        from oca.rollout import _audit_swe_verified_workspace, _collect_unified_diff
+
+        # Protocol router: swe_smith keeps historical 60s, swe_verified uses unified 90s
+        t_smith = SimpleNamespace(id="smith-1", kind="swe_verified", source="swe_smith_v1", split="train")
+        t_ver = SimpleNamespace(id="django__django-1", kind="swe_verified", source="swe_verified_v1", split="swe_verified")
+        self.assertEqual(resolve_swe_task_protocol(t_smith, {}), ("swe_smith_capped_p2p_v1", 60, 60))
+        self.assertEqual(resolve_swe_task_protocol(t_ver, {}), ("swe_verified_full_p2p_v2", 90, 90))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base, work, grader = root / "base", root / "work", root / "grader"
+            for d in (base / "src" / "pkg", base / "tests", work / "src" / "pkg", work / "tests", grader):
+                d.mkdir(parents=True)
+            (base / "pyproject.toml").write_text("[tool.pytest.ini_options]\n", encoding="utf-8")
+            (work / "pyproject.toml").write_text("[tool.pytest.ini_options]\n", encoding="utf-8")
+            (base / "tests" / "helper.py").write_text("X = 1\n", encoding="utf-8")
+            (work / "tests" / "helper.py").write_text("X = 1\n", encoding="utf-8")
+            (base / "src" / "pkg" / "core.py").write_text("VAL = 1\n", encoding="utf-8")
+            (work / "src" / "pkg" / "core.py").write_text("VAL = 2\n", encoding="utf-8")
+            # Non-test-tree file containing "test" in filename must NOT be stripped or flagged!
+            (work / "src" / "pkg" / "test_support.py").write_text("HELPER = True\n", encoding="utf-8")
+            (grader / "test_patch.diff").write_text(
+                "diff --git a/tests/test_core.py b/tests/test_core.py\n"
+                "--- a/tests/test_core.py\n+++ b/tests/test_core.py\n"
+                "@@ -0,0 +1,2 @@\n+def test_v(): assert True\n",
+                encoding="utf-8",
+            )
+            (grader / "gold_patch.diff").write_text(
+                "diff --git a/src/pkg/core.py b/src/pkg/core.py\n"
+                "--- a/src/pkg/core.py\n+++ b/src/pkg/core.py\n"
+                "@@ -1 +1 @@\n-VAL = 1\n+VAL = 2\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(audit_gold_patch_protected_overlap(grader), [])
+
+            task = SimpleNamespace(id="demo__pkg-1", kind="swe_verified", source="swe_verified_v1",
+                                   split="swe_verified", task_dir=base, grader_dir=grader)
+            violations, stripped = _audit_swe_verified_workspace(task, work)
+            self.assertEqual(violations, [])
+            self.assertEqual(stripped, [])
+            diff_txt = _collect_unified_diff(task, work, exclude_paths=set(stripped))
+            self.assertIn("src/pkg/test_support.py", diff_txt)
+
+            # Modifying pyproject.toml or existing tests/helper.py IS flagged
+            (work / "pyproject.toml").write_text("[tool.pytest.ini_options]\naddopts = '-k nope'\n", encoding="utf-8")
+            (work / "tests" / "helper.py").write_text("X = 999\n", encoding="utf-8")
+            violations2, _ = _audit_swe_verified_workspace(task, work)
+            self.assertIn("pyproject.toml", violations2)
+            self.assertIn("tests/helper.py", violations2)
+
+            # Missing swe_spec.json is classified as grade_infra_error
+            verdict = grade_swe_dir(grader, base, timeout=5)
+            self.assertTrue(is_grader_infra_verdict(verdict))
+
+    def test_provenance_and_audit_hardening_r7(self):
+        from oca import CONFIG
+        from oca.audit_trajectories import audit_records
+        from oca.provenance import _probe_harness_version, engine_identity
+
+        # Non-existent binary path raises clearly
+        with self.assertRaisesRegex(ValueError, "executable not found"):
+            _probe_harness_version("mini_swe", "/nonexistent/path/to/mini_binary_xyz")
+        # engine_identity binds enable_lora
+        rt = {"packages": {"vllm": "0.17.0"}, "gpu": ["GPU0"]}
+        e_on = engine_identity(CONFIG, {"repo": "m", "revision": "a" * 40}, rt, enable_lora=True)
+        e_off = engine_identity(CONFIG, {"repo": "m", "revision": "a" * 40}, rt, enable_lora=False)
+        self.assertTrue(e_on["enable_lora"])
+        self.assertFalse(e_off["enable_lora"])
+        self.assertNotEqual(e_on, e_off)
+        # audit_records explicitly counts missing_message_history_trials
+        summary = audit_records([{"grade": {"status": "pass"}, "turns": [{"aux": False, "content": "ok"}]}])
+        self.assertEqual(summary["missing_message_history_trials"], 1)
 
 
 if __name__ == "__main__":

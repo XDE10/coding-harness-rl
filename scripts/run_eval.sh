@@ -18,6 +18,7 @@ case "$SPLIT:$HARNESS" in
   *) SEEDS="${SEEDS:-101 102}" ;;
 esac
 CONCURRENCY="${CONCURRENCY:-32}"
+VLLM_URL="${VLLM_URL:-http://127.0.0.1:8000}"
 OUT_DIR="${OUT_DIR:-${OCA_RUNS_DIR:-$REPO_ROOT/runs}/eval_${SPLIT}_${HARNESS}}"
 
 export OCA_HF_ADAPTERS="${OCA_HF_ADAPTERS:-XDE10/Qwen3.5-9B-Harness-Adapters-v5}"
@@ -50,6 +51,7 @@ python3 -u -m oca.eval \
   --split "$SPLIT" \
   --seeds $SEEDS \
   --concurrency "$CONCURRENCY" \
+  --vllm-url "$VLLM_URL" \
   --out-dir "$OUT_DIR" \
   --lora "$LORA_SPEC"
 

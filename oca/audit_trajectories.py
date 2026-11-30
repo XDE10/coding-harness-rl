@@ -52,6 +52,7 @@ def audit_trial(rec: dict) -> dict:
     cot_preamble_turns = 0
     safe_intercepts = 0
     observed_error_marker = False
+    missing_message_history = not bool(rec.get("last_request_messages"))
 
     for t in turns:
         msg = t.get("message") or {}
@@ -91,6 +92,7 @@ def audit_trial(rec: dict) -> dict:
         "cot_preamble_turns": cot_preamble_turns,
         "had_reasoning_leak": leaked_turns > 0,
         "safe_intercepts": safe_intercepts,
+        "missing_message_history": missing_message_history,
         "observed_error_marker": observed_error_marker,
         "passed_with_observed_error_marker": bool(observed_error_marker and passed),
     }
@@ -120,6 +122,7 @@ def audit_records(records: list[dict]) -> dict:
         "think_tag_turn_rate": round(sum(x["think_tag_turns"] for x in per) / tot_turns, 4),
         "cot_preamble_turn_rate": round(sum(x["cot_preamble_turns"] for x in per) / tot_turns, 4),
         "safe_intercept_total": sum(x["safe_intercepts"] for x in per),
+        "missing_message_history_trials": sum(x["missing_message_history"] for x in per),
         "observed_error_marker_trials": len(err_trials),
         "observed_error_marker_pass_rate": (
             round(sum(x["passed_with_observed_error_marker"] for x in err_trials) / len(err_trials), 4)
@@ -150,10 +153,14 @@ def main():
         from .eval import cached_eval_record
         from .provenance import fingerprint
 
-        report = json.loads((args.eval_dir / "eval_report.json").read_text(encoding="utf-8"))
-        manifest = json.loads((args.eval_dir / "run_manifest.json").read_text(encoding="utf-8"))
-        if fingerprint(manifest) != report["manifest_fingerprint"]:
-            ap.error("The evaluation report and run manifest identify different runs")
+        report_path = args.eval_dir / "eval_report.json"
+        manifest_path = args.eval_dir / "run_manifest.json"
+        if not report_path.is_file() or not manifest_path.is_file():
+            ap.error("--eval-dir requires eval_report.json and run_manifest.json (for legacy archives, use --arm label=dir)")
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if "manifest_fingerprint" not in report or fingerprint(manifest) != report["manifest_fingerprint"]:
+            ap.error("The evaluation report and run manifest identify different runs (or legacy format; use --arm)")
         base = report["base_arm"]
         arms = [(base, Path(report["base_dir"]), report["base_fingerprint"])]
         arms.extend((label, args.eval_dir, arm["fingerprint"]) for label, arm in report["comparisons"].items())
@@ -163,7 +170,7 @@ def main():
                 tid = task["id"]
                 for seed in report["seeds"]:
                     path = root / label / f"ev-{label}-{tid}-s{seed}.json"
-                    record = cached_eval_record(path, identity, tid, seed)
+                    record = cached_eval_record(path, identity, tid, seed, expected_concurrency=None)
                     if record is not None:
                         records.append(record)
             out[label] = {**audit_records(records), "missing_or_unmatched": report["expected_trials"] - len(records)}
