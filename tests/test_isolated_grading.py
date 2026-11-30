@@ -1,3 +1,4 @@
+from contextlib import chdir
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ from unittest.mock import patch
 
 from oca._isolated_grading import (
     ISOLATED_GRADER_PROTOCOL, LEGACY_GRADING_ENV, IsolationUnavailable, make_submission, prepare_grading_config,
+    _run_controller,
 )
 from oca.benchmarks.swe_verified import grade_swe_dir
 from oca.grade import grade_repo
@@ -87,6 +89,52 @@ class IsolatedGradingTests(unittest.TestCase):
             self.assertEqual(result["status"], "pass")
         self.assertEqual(result["swe_grader_protocol"], ISOLATED_GRADER_PROTOCOL)
         self.assertIn("return 2", (self.work / "solution.py").read_text())
+
+    def test_controller_keeps_skipped_cases_in_the_scoring_denominator(self):
+        isolated = self.grader / "tests_isolated"
+        isolated.mkdir()
+        (isolated / "test_cases.py").write_text(
+            "import pytest\n"
+            "def test_value(submission):\n"
+            "    assert submission.call('solution', 'value') == {'value': 2}\n"
+            "@pytest.mark.skip(reason='unavailable fixture')\n"
+            "def test_another_case():\n"
+            "    pass\n", encoding="utf-8",
+        )
+        candidate = SimpleNamespace(call=lambda *_args: {"value": 2})
+        with chdir(self.tmp.name), patch("oca._isolated_grading.make_submission", return_value=candidate), \
+                patch.dict(os.environ, {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}):
+            result = _run_controller(str(isolated), self.work, None, 5, 5)
+        self.assertEqual((result["status"], result["passed"], result["total"], result["skipped"]),
+                         ("fail", 1, 2, 1))
+
+    def test_controller_rejects_mismatched_or_incomplete_reports(self):
+        def fake_pytest(_args, *, plugins):
+            recorder, = plugins
+            item, other = (SimpleNamespace(nodeid=node) for node in ("test_cases.py::test_one", "test_cases.py::test_two"))
+            for node in (item, other):
+                recorder.pytest_itemcollected(node)
+            recorder.pytest_collection_finish(SimpleNamespace(items=[item] if mode == "deselected" else [item, other]))
+            recorder.call("solution", "value")
+            for node in (item, other):
+                for phase in ("setup", "call", "teardown"):
+                    report = SimpleNamespace(nodeid=node.nodeid, when=phase, outcome="passed")
+                    if node is other and (mode == "deselected" or mode == "missing_node"
+                                          or mode == "missing_phase" and phase == "teardown"):
+                        continue
+                    recorder.pytest_runtest_logreport(report)
+                    if node is other and phase == "call" and mode == "duplicate":
+                        recorder.pytest_runtest_logreport(report)
+            return 0
+
+        candidate = SimpleNamespace(call=lambda *_args: {"value": 2})
+        with chdir(self.tmp.name), patch("oca._isolated_grading.make_submission", return_value=candidate), \
+                patch("pytest.main", side_effect=fake_pytest):
+            for mode in ("deselected", "missing_node", "missing_phase", "duplicate"):
+                with self.subTest(mode=mode):
+                    result = _run_controller(str(self.grader), self.work, None, 5, 5)
+                    self.assertTrue(result["grade_infra_error"])
+                    self.assertIn("incomplete or inconsistent", result["detail"])
 
     def test_linux_boundary_and_trusted_pytest_verdicts(self):
         isolated = self.grader / "tests_isolated"
