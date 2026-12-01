@@ -50,7 +50,7 @@ Adapter 选择与合并、训练记录、断点恢复和官方 SWE-bench 复判�
 
 [中文技术报告](docs/V5_EXPLAINER_ZH.md) · [English report](docs/V5_REPORT_EN.md) · [权重和评测报告](https://huggingface.co/XDE10/Qwen3.5-9B-Harness-Adapters-v5/tree/e986f449fc8e6545efa87b1ddfb0e4a30851d49e) · [贡献指南](.github/CONTRIBUTING.md)
 
-本项目受 [Hugging Face Harness Adapters](https://huggingface.co/blog/harness-adapters-at-scale) 启发，独立实现单卡训练与评测。代码采用 [MIT 协议](LICENSE)，上游署名见 [NOTICE](NOTICE)。
+本项目受 [Hugging Face Harness Adapters](https://huggingface.co/blog/harness-adapters-at-scale) 启发，独立实现单卡训练与评测。项目代码采用 [MIT 协议](LICENSE)。开源评测题保留各自的[原始许可证和来源](data/ood_oss/LICENSES/README.md)。历史 TRL 代码的署名见[第三方署名](#third-party-attribution)。
 
 ---
 
@@ -111,4 +111,10 @@ Use the [reproduction guide](docs/REPRODUCIBILITY.md) for adapter selection and 
 
 [Technical report](docs/V5_REPORT_EN.md) · [中文技术报告](docs/V5_EXPLAINER_ZH.md) · [Weights and evaluation reports](https://huggingface.co/XDE10/Qwen3.5-9B-Harness-Adapters-v5/tree/e986f449fc8e6545efa87b1ddfb0e4a30851d49e) · [Contributing](.github/CONTRIBUTING.md)
 
-Coding Harness RL is an independent project inspired by [Hugging Face Harness Adapters](https://huggingface.co/blog/harness-adapters-at-scale). Hugging Face publishes the [TRL/Harbor training example](https://github.com/huggingface/trl/tree/b2686bf5c300756cdf878b84f83a48f794e2fb94/examples/async_grpo_harbor) and the [Super Adapter model card and weights](https://huggingface.co/harness-hub/Qwen3.8-27B-super-adapter). Our implementation and evaluation protocols are described in the technical report. Code is licensed under the [MIT License](LICENSE). See [NOTICE](NOTICE) for attribution.
+Coding Harness RL is an independent project inspired by [Hugging Face Harness Adapters](https://huggingface.co/blog/harness-adapters-at-scale). Hugging Face publishes the [TRL/Harbor training example](https://github.com/huggingface/trl/tree/b2686bf5c300756cdf878b84f83a48f794e2fb94/examples/async_grpo_harbor) and the [Super Adapter model card and weights](https://huggingface.co/harness-hub/Qwen3.8-27B-super-adapter). Our implementation and evaluation protocols are described in the technical report. Project code is licensed under the [MIT License](LICENSE).
+
+## Third-party attribution
+
+- The [historical `colab/trl_reward.py`](https://github.com/XDE10/coding-harness-rl/blob/839ae12c539fca93f301066826d4c7416ba1098e/colab/trl_reward.py) adapted `tool_efficiency` from [Hugging Face TRL](https://github.com/huggingface/trl/blob/b2686bf5c300756cdf878b84f83a48f794e2fb94/examples/async_grpo_harbor/async_grpo_harbor.py) to accept the tool budget as an argument. Copyright 2020–2026 The HuggingFace Team. All rights reserved. Licensed under the [Apache License, Version 2.0](https://www.apache.org/licenses/LICENSE-2.0).
+- The Click, More Itertools, and Packaging benchmark fixtures retain their [upstream licenses and source attributions](data/ood_oss/LICENSES/README.md).
+- OpenEnv and Harbor are installed separately. Their implementations and the linked model weights are distributed separately from this repository.
