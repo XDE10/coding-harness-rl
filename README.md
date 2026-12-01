@@ -1,8 +1,64 @@
+<a name="zh-cn"></a>
+
+# Coding Harness RL · 单卡编程智能体强化学习
+
+**简体中文** · [English](#english)
+
+用一张 GPU 训练 Qwen3.5-9B，让它在原版 Pi 和 OpenCode 中读代码、改代码、跑测试。显卡轮流生成轨迹和更新 LoRA，仓库测试提供奖励。用训练时未见过的 mini-swe-agent 检查跨工具迁移。
+
+## 结果
+
+- **Super Adapter。** 分别训练 Pi 和 OpenCode LoRA，再验证两者能否互补。等权拼接在 Pi 的 60 题 SWE 子集上达到 **43.33%**，是该套件中所测 adapter 的最高点估计。
+- **Pi Soup。** 合并两次不同随机种子的 Pi LoRA，五套评测均值从基座的 **33.12% 提升到 44.27%**，在 mini-swe-agent 上提升 **10.00 个百分点**。这些是历史点估计，SWE 评测使用轻量 60 题子集。[评测口径与统计证据](docs/REPRODUCIBILITY.md#what-the-historical-v5-results-measure)
+
+## 快速开始
+
+克隆后从仓库根目录运行。完整验证需要 Linux、可用的 bubblewrap、Python 3.11 或更高版本、Git 和 Bash；沙箱不可用时评分会安全失败。
+
+```bash
+git clone --depth 1 https://github.com/XDE10/coding-harness-rl.git
+cd coding-harness-rl
+python -m pip install -e .
+bash scripts/verify.sh
+```
+
+GPU 实验需要 Linux、可用的 bubblewrap、Node.js 20.6 或更高版本。V5 使用 80–96 GB 显存的 GPU，并要求已委派 cgroup v2 的 CPU、内存、PID、I/O 控制器，以及至少有 16 GiB 可用空间的 tmpfs 工作目录（通常为 `/dev/shm`）。默认使用当前进程的 cgroup；若部署使用独立的委派子树，可在协议 JSON 中设置 `rollout.resource_limits.cgroup_root`。请使用独立的非特权账户运行部署；脚本会在安装 registry 软件包之前拒绝 root 执行。部署脚本会下载基座与推荐 adapter。
+
+复现历史 V5 结果时，需要显式开启旧版评分。仅在信任提交代码时使用以下命令。
+
+```bash
+bash scripts/setup_gpu.sh
+OCA_ALLOW_LEGACY_GRADING=1 HARNESS=pi bash scripts/run_eval.sh
+```
+
+以下命令分别运行 Pi 默认训练和已记录的 seed2 配方。单卡环境下逐条运行。
+
+```bash
+OCA_ALLOW_LEGACY_GRADING=1 HARNESS=pi bash scripts/run_train.sh
+
+OCA_ALLOW_LEGACY_GRADING=1 HARNESS=pi STEPS=50 LOSS_MODE=tis_clip LORA_SEED=2027 ROLLOUT_SEED=102 \
+  OUT_DIR=./runs/v5_pi_seed2 bash scripts/run_train.sh
+```
+
+Adapter 选择与合并、训练记录、断点恢复和官方 SWE-bench 复判见[复现指南](docs/REPRODUCIBILITY.md)。
+
+## 仓库结构
+
+- [`oca/`](oca/) 存放训练、评估、工具适配与评分代码，[`scripts/`](scripts/) 提供安装与运行入口。
+- [`protocol/`](protocol/) 存放 V5 配置和冻结清单，[`tasks/`](tasks/)、[`grader/`](grader/) 和 [`data/`](data/) 存放基准题与评分材料。
+- [`tests/`](tests/) 存放 CPU 回归测试，[`docs/`](docs/) 存放技术报告和公开实验记录。
+
+[中文技术报告](docs/V5_EXPLAINER_ZH.md) · [English report](docs/V5_REPORT_EN.md) · [权重和评测报告](https://huggingface.co/XDE10/Qwen3.5-9B-Harness-Adapters-v5/tree/e986f449fc8e6545efa87b1ddfb0e4a30851d49e) · [贡献指南](.github/CONTRIBUTING.md)
+
+本项目受 [Hugging Face Harness Adapters](https://huggingface.co/blog/harness-adapters-at-scale) 启发，独立实现单卡训练与评测。代码采用 [MIT 协议](LICENSE)，上游署名见 [NOTICE](NOTICE)。
+
+---
+
 <a name="english"></a>
 
 # Coding Harness RL
 
-**English** · [简体中文](#zh-cn)
+[简体中文](#zh-cn) · **English**
 
 [![CI](https://github.com/XDE10/coding-harness-rl/actions/workflows/ci.yml/badge.svg)](https://github.com/XDE10/coding-harness-rl/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -28,7 +84,7 @@ bash scripts/verify.sh
 
 For GPU runs, use Linux with working bubblewrap, Node.js 20.6 or later, and an 80–96 GB GPU as used in the V5 experiments. V5 rollouts also require delegated cgroup-v2 CPU, memory, PID, and I/O controllers plus at least 16 GiB free on a tmpfs workdir (normally `/dev/shm`). The default uses the process's current cgroup; a deployment with a separate delegated subtree can set `rollout.resource_limits.cgroup_root` in its protocol JSON. Run setup from a dedicated unprivileged account; the script refuses root execution before installing registry packages. Setup downloads the base weights and recommended adapter.
 
-The published V5 suites require explicit trusted-reproduction mode while the test suites migrate to isolated grading. Use the following commands only with submissions you trust.
+Reproducing the historical V5 results requires explicitly enabling legacy grading. Use the following commands only with submissions you trust.
 
 ```bash
 bash scripts/setup_gpu.sh
@@ -56,59 +112,3 @@ Use the [reproduction guide](docs/REPRODUCIBILITY.md) for adapter selection and 
 [Technical report](docs/V5_REPORT_EN.md) · [中文技术报告](docs/V5_EXPLAINER_ZH.md) · [Weights and evaluation reports](https://huggingface.co/XDE10/Qwen3.5-9B-Harness-Adapters-v5/tree/e986f449fc8e6545efa87b1ddfb0e4a30851d49e) · [Contributing](.github/CONTRIBUTING.md)
 
 Coding Harness RL is an independent project inspired by [Hugging Face Harness Adapters](https://huggingface.co/blog/harness-adapters-at-scale). Hugging Face publishes the [TRL/Harbor training example](https://github.com/huggingface/trl/tree/b2686bf5c300756cdf878b84f83a48f794e2fb94/examples/async_grpo_harbor) and the [Super Adapter model card and weights](https://huggingface.co/harness-hub/Qwen3.8-27B-super-adapter). Our implementation and evaluation protocols are described in the technical report. Code is licensed under the [MIT License](LICENSE). See [NOTICE](NOTICE) for attribution.
-
----
-
-<a name="zh-cn"></a>
-
-# Coding Harness RL · 单卡编程智能体强化学习
-
-[English](#english) · **简体中文**
-
-用一张 GPU 训练 Qwen3.5-9B，让它在原版 Pi 和 OpenCode 中读代码、改代码、跑测试。显卡轮流生成轨迹和更新 LoRA，仓库测试提供奖励。用训练时未见过的 mini-swe-agent 检查跨工具迁移。
-
-## 结果
-
-- **Super Adapter。** 分别训练 Pi 和 OpenCode LoRA，再验证两者能否互补。等权拼接在 Pi 的 60 题 SWE 子集上达到 **43.33%**，是该套件中所测 adapter 的最高点估计。
-- **Pi Soup。** 合并两次不同随机种子的 Pi LoRA，五套评测均值从基座的 **33.12% 提升到 44.27%**，在 mini-swe-agent 上提升 **10.00 个百分点**。这些是历史点估计，SWE 评测使用轻量 60 题子集。[评测口径与统计证据](docs/REPRODUCIBILITY.md#what-the-historical-v5-results-measure)
-
-## 快速开始
-
-克隆后从仓库根目录运行。完整验证需要 Linux、可用的 bubblewrap、Python 3.11 或更高版本、Git 和 Bash；沙箱不可用时评分会安全失败。
-
-```bash
-git clone --depth 1 https://github.com/XDE10/coding-harness-rl.git
-cd coding-harness-rl
-python -m pip install -e .
-bash scripts/verify.sh
-```
-
-GPU 实验需要 Linux、可用的 bubblewrap、Node.js 20.6 或更高版本。V5 使用 80–96 GB 显存的 GPU，并要求已委派 cgroup v2 的 CPU、内存、PID、I/O 控制器，以及至少有 16 GiB 可用空间的 tmpfs 工作目录（通常为 `/dev/shm`）。默认使用当前进程的 cgroup；若部署使用独立的委派子树，可在协议 JSON 中设置 `rollout.resource_limits.cgroup_root`。请使用独立的非特权账户运行部署；脚本会在安装 registry 软件包之前拒绝 root 执行。部署脚本会下载基座与推荐 adapter。
-
-V5 测试套件在迁移期间需要显式开启可信复现模式。仅在信任提交代码时使用以下命令。
-
-```bash
-bash scripts/setup_gpu.sh
-OCA_ALLOW_LEGACY_GRADING=1 HARNESS=pi bash scripts/run_eval.sh
-```
-
-以下命令分别运行 Pi 默认训练和已记录的 seed2 配方。单卡环境下逐条运行。
-
-```bash
-OCA_ALLOW_LEGACY_GRADING=1 HARNESS=pi bash scripts/run_train.sh
-
-OCA_ALLOW_LEGACY_GRADING=1 HARNESS=pi STEPS=50 LOSS_MODE=tis_clip LORA_SEED=2027 ROLLOUT_SEED=102 \
-  OUT_DIR=./runs/v5_pi_seed2 bash scripts/run_train.sh
-```
-
-Adapter 选择与合并、训练记录、断点恢复和官方 SWE-bench 复判见[复现指南](docs/REPRODUCIBILITY.md)。
-
-## 仓库结构
-
-- [`oca/`](oca/) 存放训练、评估、工具适配与评分代码，[`scripts/`](scripts/) 提供安装与运行入口。
-- [`protocol/`](protocol/) 存放 V5 配置和冻结清单，[`tasks/`](tasks/)、[`grader/`](grader/) 和 [`data/`](data/) 存放基准题与评分材料。
-- [`tests/`](tests/) 存放 CPU 回归测试，[`docs/`](docs/) 存放技术报告和公开实验记录。
-
-[中文技术报告](docs/V5_EXPLAINER_ZH.md) · [English report](docs/V5_REPORT_EN.md) · [权重和评测报告](https://huggingface.co/XDE10/Qwen3.5-9B-Harness-Adapters-v5/tree/e986f449fc8e6545efa87b1ddfb0e4a30851d49e) · [贡献指南](.github/CONTRIBUTING.md)
-
-本项目受 [Hugging Face Harness Adapters](https://huggingface.co/blog/harness-adapters-at-scale) 启发，独立实现单卡训练与评测。代码采用 [MIT 协议](LICENSE)，上游署名见 [NOTICE](NOTICE)。
