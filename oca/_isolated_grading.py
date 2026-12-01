@@ -169,7 +169,7 @@ def grade_isolated_suite(tests, work_dir, timeout, *, venv=None, cpu_limit=None)
         with tempfile.TemporaryDirectory(prefix="oca-grading-controller-") as tmp:
             result_file = Path(tmp) / "result.json"
             # The controller never imports from the candidate or its virtual environment.
-            env = {"PATH": os.defpath, "HOME": tmp, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
+            env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": tmp, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
             try:
                 process = subprocess.run(
                     [sys.executable, "-I", "-B", str(Path(__file__).resolve()), str(tests.resolve()),

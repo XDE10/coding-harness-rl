@@ -25,7 +25,9 @@ class TestGradeSupervision(unittest.TestCase):
         )
 
     def test_preserves_bounded_stdout_and_stderr(self):
-        proc = self.run_python("import sys; print('valid result'); print('diagnostic', file=sys.stderr)")
+        proc = self.run_python(
+            "import sys; sys.stdout.buffer.write(b'valid result\\n'); sys.stderr.buffer.write(b'diagnostic\\n')"
+        )
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(proc.stdout, b"valid result\n")
         self.assertEqual(proc.stderr, b"diagnostic\n")

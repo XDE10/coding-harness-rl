@@ -517,7 +517,8 @@ def main():
     ap.add_argument("--seeds", type=int, nargs="+", default=[101, 102, 103, 104])
     ap.add_argument("--thinking", action="store_true", help="Enable Qwen3 thinking mode (for Base Thinking-ON upper bound)")
     ap.add_argument("--max-output-per-call", type=int, default=0)
-    ap.add_argument("--skip-base", action="store_true")
+    ap.add_argument("--skip-base", action="store_true",
+                    help="Reuse cached base results in --out-dir/--base-dir without running base")
     ap.add_argument("--base-dir", type=Path, default=None)
     ap.add_argument("--lora", action="append", default=[], help="name=checkpoint_path (repeatable)")
     ap.add_argument("--vllm-url", default="http://127.0.0.1:8000")
@@ -757,13 +758,13 @@ def _run_eval(args, ap):
     incomplete_file = args.out_dir / "eval_report_incomplete.json"
     report["manifest_fingerprint"] = fingerprint(manifest)
     if base_missing or any(c["missing_or_errored_trials"] for c in report["comparisons"].values()):
-        report["base_summary"].pop("pass_at_1_ci95")
+        report["base_summary"].pop("pass_at_1_ci95", None)
         for comp in report["comparisons"].values():
-            comp["base"].pop("pass_at_1_ci95")
-            comp["lora"].pop("pass_at_1_ci95")
+            comp["base"].pop("pass_at_1_ci95", None)
+            comp["lora"].pop("pass_at_1_ci95", None)
             for field in ("delta_pass_at_1_ci95_pp", "task_level_permutation_p",
                           "trial_level_mcnemar_p_exploratory"):
-                comp.pop(field)
+                comp.pop(field, None)
         report["incomplete"] = True
         atomic_json(incomplete_file, report)
         out_file.unlink(missing_ok=True)

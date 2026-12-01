@@ -10,6 +10,11 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
+PYTHON_BIN="${PYTHON:-python3}"
+if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
+  PYTHON_BIN="python"
+fi
+
 export OCA_HOME="${OCA_HOME:-$HOME/.cache/oca}"
 HARNESS="${HARNESS:-pi}"
 SPLIT="${SPLIT:-heldout}"
@@ -28,7 +33,7 @@ DEFAULT_ADAPTER="$OCA_ADAPTER_ROOT/adapters/soup_v5_pi_qr_svd"
 if [ -z "${LORA_SPEC:-}" ]; then
   if [ ! -f "$DEFAULT_ADAPTER/adapter_config.json" ] || [ ! -f "$DEFAULT_ADAPTER/adapter_model.safetensors" ]; then
     echo "[run_eval] Pretrained soup_v5_pi_qr_svd not found locally; downloading from HuggingFace..."
-    timeout 900 python3 - <<'PY'
+    timeout 900 "$PYTHON_BIN" - <<'PY'
 import os
 from huggingface_hub import snapshot_download
 snapshot_download(os.environ["OCA_HF_ADAPTERS"], revision=os.environ["OCA_ADAPTER_REVISION"],
@@ -38,14 +43,14 @@ PY
   LORA_SPEC="soup_v5_pi_qr_svd=$DEFAULT_ADAPTER"
 fi
 
-if [ "$SPLIT" = "swe_verified" ] && ! python3 -m oca.benchmarks.swe_verified --check; then
+if [ "$SPLIT" = "swe_verified" ] && ! "$PYTHON_BIN" -m oca.benchmarks.swe_verified --check; then
   echo "[run_eval] Rebuilding frozen 60-task pure-Python SWE-bench_Verified subset..."
-  timeout 1800 python3 -u -m oca.benchmarks.swe_verified --protocol protocol/swe_verified_60.json
+  timeout 1800 "$PYTHON_BIN" -u -m oca.benchmarks.swe_verified --protocol protocol/swe_verified_60.json
 fi
 
 echo "[run_eval] Running paired eval: harness=$HARNESS split=$SPLIT seeds=($SEEDS) out=$OUT_DIR"
 # shellcheck disable=SC2086
-python3 -u -m oca.eval \
+"$PYTHON_BIN" -u -m oca.eval \
   --config protocol/oca-v5.json \
   --harness "$HARNESS" \
   --split "$SPLIT" \
@@ -56,5 +61,5 @@ python3 -u -m oca.eval \
   --lora "$LORA_SPEC"
 
 echo "[run_eval] Running trajectory behavioral & anti-hack audit..."
-python3 -u -m oca.audit_trajectories --eval-dir "$OUT_DIR" --out "$OUT_DIR/trajectory_audit.json"
+"$PYTHON_BIN" -u -m oca.audit_trajectories --eval-dir "$OUT_DIR" --out "$OUT_DIR/trajectory_audit.json"
 echo "[run_eval] DONE -> $OUT_DIR/eval_report.json"

@@ -147,6 +147,8 @@ def main():
     args = ap.parse_args()
     out = {}
     for spec in args.arm or []:
+        if "=" not in spec:
+            ap.error(f"Invalid --arm {spec!r}; expected label=dir_of_trial_jsons")
         label, path_str = spec.split("=", 1)
         out[label] = audit_arm_dir(Path(path_str))
     if args.eval_dir:

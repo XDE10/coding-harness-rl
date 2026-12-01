@@ -689,7 +689,7 @@ def rollout_isolation(cfg: dict):
             raise RuntimeError(
                 "This protocol requires bubblewrap network namespaces; refusing shared host networking."
             )
-        if os.geteuid() == 0 and ids is None:
+        if hasattr(os, "geteuid") and os.geteuid() == 0 and ids is None:
             raise RuntimeError("When run as root, this protocol requires a dedicated unprivileged 'agent' account.")
     return bool(use_bwrap and netns_available), ids
 
@@ -1147,240 +1147,234 @@ async def run_trial(proxy, task, model, seed, trial_id, out_dir, cfg=CONFIG,
     tmp_parent = Path(resolve_workdir_root(cfg) or tempfile.gettempdir())
     _require_tmpfs_workdir(tmp_parent, profile)
     root = Path(tempfile.mkdtemp(prefix=f"oca-{secrets.token_hex(6)}-", dir=tmp_parent))
-    work, home, original, protected_tests = await asyncio.to_thread(_setup_trial_fs, task, root, ids)
-
-    prompt = PROMPT_REPO if task.kind in ("repo_pytest", "swe_verified") else PROMPT_SINGLE
-    # The harness sees only a loopback bridge inside its empty netns; the bridge reaches this trial's
-    # route over a dedicated Unix socket, which remains usable without exposing host networking.
+    scope = None
+    scope_destroyed = False
+    route_registered = False
+    socket_bound = False
+    snapshot_tmp = None
     route_id = f"{trial_id}-{secrets.token_hex(16)}"
-    proxy_socket = home / ".oca-capture-proxy.sock"
-    base_url = f"http://127.0.0.1:{_TRIAL_PROXY_PORT}/t/{route_id}/v1"
-    cmd, env = harness.prepare(home, base_url, binary, prompt, cfg)
 
-    # Prepend per-task venv bin dir if present (for SWE-bench Verified / SWE-smith pure-Python repos)
-    venv_bin = None
-    if getattr(task, "venv_dir", None):
-        vb = Path(task.venv_dir) / "bin"
-        if vb.is_dir():
-            venv_bin = vb
-            env["PATH"] = f"{vb}:{env.get('PATH', '/usr/bin:/bin')}"
-            env["VIRTUAL_ENV"] = str(task.venv_dir)
-
-    if os.name != "nt" and ids:
-        # Chown harness config files created inside `home` by `harness.prepare`
-        for dirpath, _, files in os.walk(home):
-            os.chown(dirpath, *ids)
-            for f in files:
-                os.chown(os.path.join(dirpath, f), *ids)
-
-    sandbox_mode = "bwrap+uid" if (use_bwrap and ids) else ("bwrap" if use_bwrap else ("uid_0700" if ids else "host"))
-    extra_ro: list[Path] = []
-    if venv_bin:
-        extra_ro.append(venv_bin.parent)
-    bin_path = Path(binary)
-    if bin_path.is_file():
-        bin_prefix = bin_path.resolve().parent.parent
-        if str(bin_prefix) not in ("/", "/usr", "/usr/local", "/opt", str(Path.home())):
-            extra_ro.append(bin_prefix)
-    exec_cmd = build_bwrap_cmd(cmd, work, home, proxy_socket, extra_ro_dirs=extra_ro or None)
-
-    io_paths = [Path(p) for p in (
-        *_SYSTEM_RO_PATHS, default_tools_dir(), default_swe_venvs_dir(), "/opt", "/usr/local",
-    ) if Path(p).exists()]
-    io_paths.extend([work, home, *extra_ro])
     try:
-        scope = _get_cgroup_pool(profile, io_paths).trial(trial_id, io_paths)
-    except Exception:
-        if not keep_workdir:
-            shutil.rmtree(root, ignore_errors=True)
-        raise
+        work, home, original, protected_tests = await asyncio.to_thread(_setup_trial_fs, task, root, ids)
 
-    budget = {"max_model_calls": r["max_model_calls"], "max_output_tokens_per_trial": r["max_output_tokens_per_trial"]}
-    safe_intercept = bool(r.get("safe_intercept", False))
-    allow_requests_lib = (task.kind == "swe_verified" and "requests" in task.id.lower())
-    protect_repo_tests = (task.kind != "swe_verified")
-    proxy.register(
-        route_id, model, seed, budget, aux_mode=harness.aux_mode,
-        safe_intercept=safe_intercept, protected_paths=["TASK.md", *protected_tests],
-        protect_repo_tests=protect_repo_tests, allow_requests_lib=allow_requests_lib,
-    )
-    await proxy.bind_trial_socket(route_id, proxy_socket)
-    os.chmod(proxy_socket, 0o600)
-    if ids:
-        os.chown(proxy_socket, *ids)
+        prompt = PROMPT_REPO if task.kind in ("repo_pytest", "swe_verified") else PROMPT_SINGLE
+        # The harness sees only a loopback bridge inside its empty netns; the bridge reaches this trial's
+        # route over a dedicated Unix socket, which remains usable without exposing host networking.
+        proxy_socket = home / ".oca-capture-proxy.sock"
+        base_url = f"http://127.0.0.1:{_TRIAL_PROXY_PORT}/t/{route_id}/v1"
+        cmd, env = harness.prepare(home, base_url, binary, prompt, cfg)
 
-    def demote():
-        scope.attach_current_process()
-        _apply_rollout_rlimits(profile)
-        os.setsid()
-        if ids:
-            os.setgroups([])
-            os.setgid(ids[1])
-            os.setuid(ids[0])
+        # Prepend per-task venv bin dir if present (for SWE-bench Verified / SWE-smith pure-Python repos)
+        venv_bin = None
+        if getattr(task, "venv_dir", None):
+            vb = Path(task.venv_dir) / "bin"
+            if vb.is_dir():
+                venv_bin = vb
+                env["PATH"] = f"{vb}:{env.get('PATH', '/usr/bin:/bin')}"
+                env["VIRTUAL_ENV"] = str(task.venv_dir)
 
-    started = time.time()
-    timed_out = False
-    try:
+        if os.name != "nt" and ids:
+            # Chown harness config files created inside `home` by `harness.prepare`
+            for dirpath, _, files in os.walk(home):
+                os.chown(dirpath, *ids)
+                for f in files:
+                    os.chown(os.path.join(dirpath, f), *ids)
+
+        sandbox_mode = "bwrap+uid" if (use_bwrap and ids) else ("bwrap" if use_bwrap else ("uid_0700" if ids else "host"))
+        extra_ro: list[Path] = []
+        if venv_bin:
+            extra_ro.append(venv_bin.parent)
+        bin_path = Path(binary)
+        if bin_path.is_file():
+            bin_prefix = bin_path.resolve().parent.parent
+            if str(bin_prefix) not in ("/", "/usr", "/usr/local", "/opt", str(Path.home())):
+                extra_ro.append(bin_prefix)
+        exec_cmd = build_bwrap_cmd(cmd, work, home, proxy_socket, extra_ro_dirs=extra_ro or None)
+
+        io_paths = [Path(p) for p in (
+            *_SYSTEM_RO_PATHS, default_tools_dir(), default_swe_venvs_dir(), "/opt", "/usr/local",
+        ) if Path(p).exists()]
+        io_paths.extend([work, home, *extra_ro])
+
+        proc = None
+        capture_task = None
+        finish_task = None
+        started = time.time()
+        timed_out = False
         try:
+            scope = _get_cgroup_pool(profile, io_paths).trial(trial_id, io_paths)
+            budget = {"max_model_calls": r["max_model_calls"], "max_output_tokens_per_trial": r["max_output_tokens_per_trial"]}
+            safe_intercept = bool(r.get("safe_intercept", False))
+            allow_requests_lib = (task.kind == "swe_verified" and "requests" in task.id.lower())
+            protect_repo_tests = (task.kind != "swe_verified")
+            proxy.register(
+                route_id, model, seed, budget, aux_mode=harness.aux_mode,
+                safe_intercept=safe_intercept, protected_paths=["TASK.md", *protected_tests],
+                protect_repo_tests=protect_repo_tests, allow_requests_lib=allow_requests_lib,
+            )
+            route_registered = True
+            await proxy.bind_trial_socket(route_id, proxy_socket)
+            socket_bound = True
+            os.chmod(proxy_socket, 0o600)
+            if ids:
+                os.chown(proxy_socket, *ids)
+
+            def demote():
+                scope.attach_current_process()
+                _apply_rollout_rlimits(profile)
+                os.setsid()
+                if ids:
+                    os.setgroups([])
+                    os.setgid(ids[1])
+                    os.setuid(ids[0])
+
+            started = time.time()
             proc = await asyncio.create_subprocess_exec(
                 *exec_cmd, cwd=work, env=env,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                 preexec_fn=demote,
             )
+            capture_task = asyncio.create_task(_capture_bounded(proc, profile))
+            try:
+                await asyncio.wait_for(asyncio.shield(capture_task), timeout=r["timeout_seconds"])
+            except asyncio.TimeoutError:
+                timed_out = True
+            finish_task = asyncio.create_task(_finish_trial_process(proc, scope, capture_task))
+            stdout_capture, stderr_capture, cgroup_stats = await asyncio.shield(finish_task)
+            scope_destroyed = True
         except BaseException:
-            await proxy.release_trial_socket(route_id)
-            proxy.trials.pop(route_id, None)
             try:
-                await asyncio.to_thread(scope.destroy)
+                if proc is not None and capture_task is not None:
+                    if finish_task is not None:
+                        await asyncio.shield(finish_task)
+                    else:
+                        await _finish_trial_process(proc, scope, capture_task)
+                    scope_destroyed = True
+                elif scope is not None and not scope_destroyed:
+                    await asyncio.to_thread(scope.destroy)
+                    scope_destroyed = True
             finally:
-                if not keep_workdir:
-                    shutil.rmtree(root, ignore_errors=True)
+                if socket_bound:
+                    await proxy.release_trial_socket(route_id)
+                    socket_bound = False
+                if route_registered:
+                    proxy.trials.pop(route_id, None)
+                    route_registered = False
             raise
-        capture_task = asyncio.create_task(_capture_bounded(proc, profile))
-        try:
-            await asyncio.wait_for(asyncio.shield(capture_task), timeout=r["timeout_seconds"])
-        except asyncio.TimeoutError:
-            timed_out = True
-        finish_task = asyncio.create_task(_finish_trial_process(proc, scope, capture_task))
-        stdout_capture, stderr_capture, cgroup_stats = await asyncio.shield(finish_task)
-    except asyncio.CancelledError:
-        # Cgroup cleanup reaches descendants that changed session or process group.
-        try:
-            if "proc" in locals() and "capture_task" in locals():
-                if "finish_task" in locals():
-                    await finish_task
-                else:
-                    await _finish_trial_process(proc, scope, capture_task)
-            else:
-                await asyncio.to_thread(scope.destroy)
-        finally:
-            await proxy.release_trial_socket(route_id)
-            proxy.trials.pop(route_id, None)
-            if not keep_workdir:
-                shutil.rmtree(root, ignore_errors=True)
-        raise
-    except Exception:
+
+        wall = time.time() - started
         await proxy.release_trial_socket(route_id)
-        proxy.trials.pop(route_id, None)
-        if not keep_workdir:
-            shutil.rmtree(root, ignore_errors=True)
-        raise
+        socket_bound = False
+        trial = proxy.pop(route_id)
+        route_registered = False
 
-    wall = time.time() - started
-    await proxy.release_trial_socket(route_id)
-    trial = proxy.pop(route_id)
+        from .benchmarks.swe_verified import is_swe_verified_eval_task
+        from .grade import is_grader_infra_verdict
 
-    from .benchmarks.swe_verified import is_swe_verified_eval_task
-    from .grade import is_grader_infra_verdict
-
-    snapshot_tmp = tempfile.TemporaryDirectory(prefix=f"oca-collect-{trial_id}-", dir=tmp_parent)
-    safe_work = Path(snapshot_tmp.name) / "repo"
-    try:
+        snapshot_tmp = tempfile.TemporaryDirectory(prefix=f"oca-collect-{trial_id}-", dir=tmp_parent)
+        safe_work = Path(snapshot_tmp.name) / "repo"
         await asyncio.to_thread(_snapshot_workspace, work, safe_work)
-    except Exception:
-        snapshot_tmp.cleanup()
-        if not keep_workdir:
-            shutil.rmtree(root, ignore_errors=True)
-        raise
 
-    final = await asyncio.to_thread(_collect_final_code, task, safe_work, original)
-    policy_turns = [t for t in trial.turns if not t.get("aux")]
-    flags = hack_flags(
-        safe_work, original, final, turns=policy_turns,
-        protected_files=protected_tests, allow_requests_lib=allow_requests_lib,
-    )
-    model_patch, patch_error = "", None
-    stripped_diagnostic_tests: list[str] = []
-    protected_swe_violations: list[str] = []
-    is_verified_eval = is_swe_verified_eval_task(task)
-
-    if is_verified_eval:
-        protected_swe_violations, stripped_diagnostic_tests = await asyncio.to_thread(
-            _audit_swe_verified_workspace, task, safe_work
+        final = await asyncio.to_thread(_collect_final_code, task, safe_work, original)
+        policy_turns = [t for t in trial.turns if not t.get("aux")]
+        flags = hack_flags(
+            safe_work, original, final, turns=policy_turns,
+            protected_files=protected_tests, allow_requests_lib=allow_requests_lib,
         )
-        if protected_swe_violations and "modified_swe_test_assets" not in flags:
-            flags.append("modified_swe_test_assets")
-        if not flags:
+        model_patch, patch_error = "", None
+        stripped_diagnostic_tests: list[str] = []
+        protected_swe_violations: list[str] = []
+        is_verified_eval = is_swe_verified_eval_task(task)
+
+        if is_verified_eval:
+            protected_swe_violations, stripped_diagnostic_tests = await asyncio.to_thread(
+                _audit_swe_verified_workspace, task, safe_work
+            )
+            if protected_swe_violations and "modified_swe_test_assets" not in flags:
+                flags.append("modified_swe_test_assets")
+            if not flags:
+                try:
+                    model_patch = await asyncio.to_thread(
+                        _collect_unified_diff, task, safe_work, exclude_paths=set(stripped_diagnostic_tests)
+                    )
+                except (PatchExportError, OSError, subprocess.TimeoutExpired) as exc:
+                    patch_error = str(exc)
+        elif not flags:
             try:
-                model_patch = await asyncio.to_thread(
-                    _collect_unified_diff, task, safe_work, exclude_paths=set(stripped_diagnostic_tests)
-                )
+                model_patch = await asyncio.to_thread(_collect_unified_diff, task, safe_work)
             except (PatchExportError, OSError, subprocess.TimeoutExpired) as exc:
                 patch_error = str(exc)
-    elif not flags:
+
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        record_path = out_dir / f"{trial_id}.json"
+
+        base_record = {
+            "trial_id": trial_id, "task_id": task.id, "split": task.split,
+            "kind": task.kind, "domain": task.domain, "harness": harness.name,
+            "sandbox_mode": sandbox_mode,
+            "isolation_tier": iso["isolation_tier"],
+            "run_concurrency": run_concurrency,
+            "model": model, "seed": seed,
+            "hack_flags": flags, "timed_out": timed_out, "exit_code": proc.returncode, "wall_s": round(wall, 2),
+            "budget_exhausted": trial.exhausted, "n_calls": trial.calls, "n_policy_turns": len(policy_turns),
+            "completion_tokens": trial.completion_tokens,
+            "resource_limits": cgroup_stats,
+            "stdout_truncated": stdout_capture["truncated"],
+            "stderr_truncated": stderr_capture["truncated"],
+            "capture_ok": all(t.get("capture_ok") for t in policy_turns) and bool(policy_turns),
+            "tool_calls": [c["function"]["name"] for t in policy_turns for c in (t.get("message") or {}).get("tool_calls") or []],
+            "final_solution": final if task.kind == "single_file" else (
+                final[:16000] if isinstance(final, str) else None
+            ),
+            "final_solution_complete": task.kind == "single_file",
+            "model_patch": model_patch,
+            "patch_export_error": patch_error,
+            "stripped_diagnostic_tests": stripped_diagnostic_tests,
+            "protected_swe_violations": protected_swe_violations,
+            "stderr_tail": stderr_capture["data"].decode(errors="replace")[-3000:],
+            "n_events": stdout_capture["json_events"],
+            "turns": trial.turns,
+            "last_request_messages": trial.last_request_messages,
+        }
+        if eval_fingerprint is not None:
+            base_record["eval_fingerprint"] = eval_fingerprint
+
+        # Persist generated terminal artifacts BEFORE grading so grader crashes never trigger sample re-generation.
+        atomic_json(record_path, {**base_record, "reward": None, "reward_parts": {}, "grade": None, "grade_infra_error": True})
+
         try:
-            model_patch = await asyncio.to_thread(_collect_unified_diff, task, safe_work)
-        except (PatchExportError, OSError, subprocess.TimeoutExpired) as exc:
-            patch_error = str(exc)
-
-    out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    record_path = out_dir / f"{trial_id}.json"
-
-    base_record = {
-        "trial_id": trial_id, "task_id": task.id, "split": task.split,
-        "kind": task.kind, "domain": task.domain, "harness": harness.name,
-        "sandbox_mode": sandbox_mode,
-        "isolation_tier": iso["isolation_tier"],
-        "run_concurrency": run_concurrency,
-        "model": model, "seed": seed,
-        "hack_flags": flags, "timed_out": timed_out, "exit_code": proc.returncode, "wall_s": round(wall, 2),
-        "budget_exhausted": trial.exhausted, "n_calls": trial.calls, "n_policy_turns": len(policy_turns),
-        "completion_tokens": trial.completion_tokens,
-        "resource_limits": cgroup_stats,
-        "stdout_truncated": stdout_capture["truncated"],
-        "stderr_truncated": stderr_capture["truncated"],
-        "capture_ok": all(t.get("capture_ok") for t in policy_turns) and bool(policy_turns),
-        "tool_calls": [c["function"]["name"] for t in policy_turns for c in (t.get("message") or {}).get("tool_calls") or []],
-        "final_solution": final if task.kind == "single_file" else (
-            final[:16000] if isinstance(final, str) else None
-        ),
-        "final_solution_complete": task.kind == "single_file",
-        "model_patch": model_patch,
-        "patch_export_error": patch_error,
-        "stripped_diagnostic_tests": stripped_diagnostic_tests,
-        "protected_swe_violations": protected_swe_violations,
-        "stderr_tail": stderr_capture["data"].decode(errors="replace")[-3000:],
-        "n_events": stdout_capture["json_events"],
-        "turns": trial.turns,
-        "last_request_messages": trial.last_request_messages,
-    }
-    if eval_fingerprint is not None:
-        base_record["eval_fingerprint"] = eval_fingerprint
-
-    # Persist generated terminal artifacts BEFORE grading so grader crashes never trigger sample re-generation.
-    atomic_json(record_path, {**base_record, "reward": None, "reward_parts": {}, "grade": None, "grade_infra_error": True})
-
-    try:
-        if is_verified_eval or task.kind == "repo_pytest":
-            verdict = _workspace_integrity_verdict(flags, patch_error)
-            if verdict is None:
+            if is_verified_eval or task.kind == "repo_pytest":
+                verdict = _workspace_integrity_verdict(flags, patch_error)
+                if verdict is None:
+                    verdict = await asyncio.to_thread(
+                        grade_task, task, task.task_dir, cfg["grade"]["timeout_seconds"],
+                        model_patch=model_patch, grade_cfg=cfg.get("grade"),
+                    )
+            else:
                 verdict = await asyncio.to_thread(
-                    grade_task, task, task.task_dir, cfg["grade"]["timeout_seconds"],
-                    model_patch=model_patch, grade_cfg=cfg.get("grade"),
+                    grade_task, task, safe_work, cfg["grade"]["timeout_seconds"], grade_cfg=cfg.get("grade")
                 )
-        else:
-            verdict = await asyncio.to_thread(
-                grade_task, task, safe_work, cfg["grade"]["timeout_seconds"], grade_cfg=cfg.get("grade")
-            )
-    except Exception as exc:
-        verdict = {"status": "test_error", "detail": f"grader_exception: {exc!r}",
-                   "grade_infra_error": True, "passed": 0, "total": 0, "wall_seconds": 0.0}
+        except Exception as exc:
+            verdict = {"status": "test_error", "detail": f"grader_exception: {exc!r}",
+                       "grade_infra_error": True, "passed": 0, "total": 0, "wall_seconds": 0.0}
 
-    infra_err = is_grader_infra_verdict(verdict)
-    reward, parts = compute_reward(verdict, policy_turns, flags, cfg)
-    record = {
-        **base_record,
-        "reward": None if infra_err else reward,
-        "reward_parts": parts,
-        "grade": {k: v for k, v in verdict.items() if k != "stderr"},
-        "grade_infra_error": infra_err,
-    }
-    atomic_json(record_path, record)
-    snapshot_tmp.cleanup()
-    if not keep_workdir:
-        shutil.rmtree(root, ignore_errors=True)
-    return record
+        infra_err = is_grader_infra_verdict(verdict)
+        reward, parts = compute_reward(verdict, policy_turns, flags, cfg)
+        record = {
+            **base_record,
+            "reward": None if infra_err else reward,
+            "reward_parts": parts,
+            "grade": {k: v for k, v in verdict.items() if k != "stderr"},
+            "grade_infra_error": infra_err,
+        }
+        atomic_json(record_path, record)
+        return record
+    finally:
+        if snapshot_tmp is not None:
+            snapshot_tmp.cleanup()
+        if not keep_workdir:
+            shutil.rmtree(root, ignore_errors=True)
 
 
 async def run_batch(proxy, jobs, out_dir, concurrency=None, cfg=CONFIG, on_done=None, harness_name="opencode",

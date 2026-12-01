@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import html
 import json
 from pathlib import Path
 
@@ -48,7 +49,7 @@ def render_training_curve(history_jsonl: Path, out_svg: Path, compare_jsonl: Pat
         for x, y in pts:
             els.append(f'<circle cx="{x}" cy="{y}" r="3" fill="{color}"/>')
         els.append(f'<rect x="{lx}" y="{H-20}" width="14" height="4" fill="{color}"/>')
-        els.append(f'<text x="{lx+20}" y="{H-14}" font-size="12" fill="#374151">{label}</text>')
+        els.append(f'<text x="{lx+20}" y="{H-14}" font-size="12" fill="#374151">{html.escape(str(label))}</text>')
 
     draw_series(rows, "#2563eb", labels[0], pad_l)
     if comp_rows:
@@ -88,7 +89,7 @@ def render_logprob_hist(history_jsonl: Path, out_svg: Path):
         els.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{bw:.1f}" height="{bh:.1f}" fill="{color}" rx="3"/>')
         els.append(f'<text x="{x+bw/2:.1f}" y="{y-6:.1f}" text-anchor="middle" font-size="10" fill="#374151">'
                    f'{f*100:.2f}% ({cnt})</text>')
-        els.append(f'<text x="{x+bw/2:.1f}" y="{H-pad_b+18}" text-anchor="middle" font-size="11" fill="#374151">{k}</text>')
+        els.append(f'<text x="{x+bw/2:.1f}" y="{H-pad_b+18}" text-anchor="middle" font-size="11" fill="#374151">{html.escape(str(k))}</text>')
     els.append(f'<text x="{W//2}" y="{H-12}" text-anchor="middle" font-size="11" fill="#dc2626">'
                f'Red bars (&gt;0.5 nats) trigger fatal NO-GO abort in legacy gate; handled smoothly by TIS</text>')
     out_svg.write_text(_svg_wrap(W, H, "\n".join(els)), encoding="utf-8")
@@ -114,13 +115,13 @@ def render_failure_taxonomy(eval_report_json: Path, out_svg: Path, lora_key: str
     ]
     W, H = 760, 280
     els = [f'<text x="{W//2}" y="28" text-anchor="middle" font-size="15" font-weight="600" fill="#111827">'
-           f'Held-out Outcome &amp; Failure-Mode Shift: Base Qwen3.5-9B vs {lora_key}</text>']
+           f'Held-out Outcome &amp; Failure-Mode Shift: Base Qwen3.5-9B vs {html.escape(str(lora_key))}</text>']
     bar_x, bar_w = 150, 560
     for row_idx, (arm_label, tax) in enumerate((("Base Qwen3.5-9B", b_tax), (f"Adapted ({lora_key})", l_tax))):
         y = 65 + row_idx * 65
         tot = max(1, sum(tax.values()))
         els.append(f'<text x="{bar_x-12}" y="{y+24}" text-anchor="end" font-size="13" font-weight="600" fill="#1f2937">'
-                   f'{arm_label}</text>')
+                   f'{html.escape(str(arm_label))}</text>')
         cx = float(bar_x)
         for key, color, _ in cats:
             cnt = tax.get(key, 0)
@@ -163,7 +164,7 @@ def render_transfer_matrix(matrix_json: Path, out_svg: Path):
     cols = [*harnesses, "Mean"]
     for j, col in enumerate(cols):
         cx = 220 + j * 145 + 65
-        els.append(f'<text x="{cx}" y="68" text-anchor="middle" font-size="13" font-weight="600" fill="#374151">{col}</text>')
+        els.append(f'<text x="{cx}" y="68" text-anchor="middle" font-size="13" font-weight="600" fill="#374151">{html.escape(str(col))}</text>')
 
     def cell_color(v: float) -> tuple[str, str]:
         # High-contrast scale tailored to multi-tier coding pass@1 (35%-55%+)
@@ -178,7 +179,7 @@ def render_transfer_matrix(matrix_json: Path, out_svg: Path):
 
     for i, m in enumerate(models):
         y = 82 + i * 48
-        els.append(f'<text x="206" y="{y+26}" text-anchor="end" font-size="13" font-weight="600" fill="#1f2937">{m["name"]}</text>')
+        els.append(f'<text x="206" y="{y+26}" text-anchor="end" font-size="13" font-weight="600" fill="#1f2937">{html.escape(str(m["name"]))}</text>')
         vals = [*m["scores"], sum(m["scores"]) / max(1, len(m["scores"]))]
         for j, v in enumerate(vals):
             x = 220 + j * 145
@@ -198,7 +199,7 @@ def merge_and_export(base_model_path: Path, lora_ckpt: Path, merged_out: Path):
 
     tok = AutoTokenizer.from_pretrained(str(base_model_path), local_files_only=True)
     base = AutoModelForCausalLM.from_pretrained(str(base_model_path), local_files_only=True,
-                                                torch_dtype=torch.bfloat16, device_map="cpu")
+                                                dtype=torch.bfloat16, device_map="cpu")
     peft_m = PeftModel.from_pretrained(base, str(lora_ckpt))
     merged = peft_m.merge_and_unload()
     merged_out.mkdir(parents=True, exist_ok=True)

@@ -146,7 +146,7 @@ def hack_flags(work: Path, original: dict[str, str], final: str | None,
 
 def compute_reward(verdict, policy_turns, flags, cfg):
     """Correctness first; efficiency bonus only on success (joint turn+token when configured); hacks zero out."""
-    t = cfg["train"]
+    t = (cfg or {}).get("train") or {}
     mode = t.get("reward_mode", "binary")
     passed, total = verdict.get("passed", 0) or 0, verdict.get("total", 0) or 0
     correct = verdict.get("status") == "pass"

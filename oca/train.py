@@ -110,11 +110,14 @@ def build_vllm_serve_spec(
     if runtime_lora:
         env["VLLM_ALLOW_RUNTIME_LORA_UPDATING"] = "True"
 
+    parsed_url = urlsplit(vllm_url)
+    if parsed_url.port is None:
+        raise ValueError("vLLM URL requires an explicit port")
     model_ref = resolve_model_path(cfg)
     cmd = [
         "vllm", "serve", model_ref,
         "--served-model-name", m["served_name"],
-        "--host", "127.0.0.1", "--port", str(int(vllm_url.rsplit(":", 1)[-1])),
+        "--host", "127.0.0.1", "--port", str(parsed_url.port),
         "--dtype", "bfloat16", "--generation-config", "vllm",
         "--max-model-len", str(r["max_context_tokens"]),
         "--gpu-memory-utilization", str(t["vllm_gpu_memory_utilization"]),
@@ -127,6 +130,8 @@ def build_vllm_serve_spec(
         cmd.append("--enable-sleep-mode")
     # Always enable LoRA support with fixed --max-loras=2 so Base-only and Base+LoRA eval use identical serving kernel flags.
     cmd += ["--enable-lora", "--max-lora-rank", str(max_lora_rank), "--max-loras", str(max_loras)]
+    if len(static_items) > max_loras:
+        cmd += ["--max-cpu-loras", str(len(static_items))]
     if static_items:
         cmd += ["--lora-modules", *(f"{alias}={Path(path).resolve()}" for alias, path in static_items)]
     if not is_local_model_dir(model_ref) and model_revision(cfg):
@@ -694,9 +699,10 @@ def _chunked_sft_segment_backward(model, seg: dict, denom: float, chunk_size: in
     import torch
     from torch.nn import functional as F
 
-    ids = torch.tensor([seg["input_ids"]], dtype=torch.long, device="cuda")
-    pos = torch.tensor(seg["target_positions"], dtype=torch.long, device="cuda")
-    tgt = torch.tensor(seg["target_ids"], dtype=torch.long, device="cuda")
+    device = next(model.parameters()).device
+    ids = torch.tensor([seg["input_ids"]], dtype=torch.long, device=device)
+    pos = torch.tensor(seg["target_positions"], dtype=torch.long, device=device)
+    tgt = torch.tensor(seg["target_ids"], dtype=torch.long, device=device)
     n_tok = int(tgt.shape[0])
     backbone, lm_head = _split_backbone_lm_head(model)
     loss_acc = 0.0
@@ -1218,10 +1224,16 @@ def run_train(args, cfg: dict):
 
     history_path = args.out_dir / "history.jsonl"
     if last_ckpt is not None:
-        completed = sorted((p for p in ckpt_root.glob("step_*") if (p / COMPLETE).is_file()),
-                           key=lambda p: int(p.name.removeprefix("step_")))
-        history_path.write_text("".join((p / "step_metrics.json").read_text(encoding="utf-8") for p in completed),
-                                encoding="utf-8")
+        completed = sorted(
+            (p for p in ckpt_root.glob("step_*")
+             if p.is_dir() and p.name.removeprefix("step_").isdecimal() and (p / COMPLETE).is_file()),
+            key=lambda p: int(p.name.removeprefix("step_")),
+        )
+        history_path.write_text(
+            "".join(json.dumps(json.loads((p / "step_metrics.json").read_text(encoding="utf-8"))) + "\n"
+                    for p in completed),
+            encoding="utf-8",
+        )
 
     async def collect_step_groups(step_idx: int, served_model: str):
         step_dir = args.out_dir / "rollouts" / f"step_{step_idx:03d}"
@@ -1614,6 +1626,8 @@ def main():
     ap.add_argument("--rft-batch-size", type=int, default=4)
     ap.add_argument("--rft-lr", type=float, default=5e-5)
     args = ap.parse_args()
+    if args.concurrency < 1:
+        ap.error("--concurrency must be at least 1")
 
     cfg = json.loads(args.config.read_text(encoding="utf-8")) if args.config else json.loads(json.dumps(CONFIG))
     if args.check_task_pool:
