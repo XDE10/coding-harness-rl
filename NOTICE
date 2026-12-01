@@ -8,7 +8,7 @@ Licensed under the Apache License, Version 2.0.
 The local adaptation passes the tool budget as an argument.
 The file and original attribution are available in repository history at
 https://github.com/XDE10/coding-harness-rl/tree/839ae12c539fca93f301066826d4c7416ba1098e
-See the current LICENSE file for the license text.
+See https://www.apache.org/licenses/LICENSE-2.0 for the upstream Apache-2.0 license text.
 
 The fixtures in data/ood_oss contain source and tests from Click, More Itertools,
 and Packaging. Their original license texts and source mapping are in

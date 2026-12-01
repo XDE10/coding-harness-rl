@@ -7,7 +7,7 @@ name = "coding-harness-rl"
 version = "0.5.2"
 description = "Single-GPU colocated Agentic RL (Dr.GRPO + Dual-Ratio TIS-Clip, Prefix-Merged Packing, 248-Module LoRA) for unmodified CLI coding harnesses (OpenCode, Pi, mini-swe-agent)"
 readme = "README.md"
-license = "Apache-2.0"
+license = "MIT"
 license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.11"
 dependencies = [

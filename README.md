@@ -5,7 +5,7 @@
 **English** · [简体中文](#zh-cn)
 
 [![CI](https://github.com/XDE10/coding-harness-rl/actions/workflows/ci.yml/badge.svg)](https://github.com/XDE10/coding-harness-rl/actions/workflows/ci.yml)
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![V5 weights](https://img.shields.io/badge/Hugging%20Face-V5%20adapters-yellow)](https://huggingface.co/XDE10/Qwen3.5-9B-Harness-Adapters-v5)
 
 Train Qwen3.5-9B to fix code in unmodified Pi and OpenCode on a single GPU. One GPU alternates between generating rollouts and updating LoRA weights. Repository tests supply the reward. mini-swe-agent provides a check on transfer to a harness the model never trained with.
@@ -55,7 +55,7 @@ Use the [reproduction guide](docs/REPRODUCIBILITY.md) for adapter selection and 
 
 [Technical report](docs/V5_REPORT_EN.md) · [中文技术报告](docs/V5_EXPLAINER_ZH.md) · [Weights and evaluation reports](https://huggingface.co/XDE10/Qwen3.5-9B-Harness-Adapters-v5/tree/e986f449fc8e6545efa87b1ddfb0e4a30851d49e) · [Contributing](.github/CONTRIBUTING.md)
 
-Coding Harness RL is an independent project inspired by [Hugging Face Harness Adapters](https://huggingface.co/blog/harness-adapters-at-scale). Hugging Face publishes the [TRL/Harbor training example](https://github.com/huggingface/trl/tree/b2686bf5c300756cdf878b84f83a48f794e2fb94/examples/async_grpo_harbor) and the [Super Adapter model card and weights](https://huggingface.co/harness-hub/Qwen3.8-27B-super-adapter). Our implementation and evaluation protocols are described in the technical report. Code is licensed under [Apache 2.0](LICENSE). See [NOTICE](NOTICE) for attribution.
+Coding Harness RL is an independent project inspired by [Hugging Face Harness Adapters](https://huggingface.co/blog/harness-adapters-at-scale). Hugging Face publishes the [TRL/Harbor training example](https://github.com/huggingface/trl/tree/b2686bf5c300756cdf878b84f83a48f794e2fb94/examples/async_grpo_harbor) and the [Super Adapter model card and weights](https://huggingface.co/harness-hub/Qwen3.8-27B-super-adapter). Our implementation and evaluation protocols are described in the technical report. Code is licensed under the [MIT License](LICENSE). See [NOTICE](NOTICE) for attribution.
 
 ---
 
@@ -111,4 +111,4 @@ Adapter 选择与合并、训练记录、断点恢复和官方 SWE-bench 复判�
 
 [中文技术报告](docs/V5_EXPLAINER_ZH.md) · [English report](docs/V5_REPORT_EN.md) · [权重和评测报告](https://huggingface.co/XDE10/Qwen3.5-9B-Harness-Adapters-v5/tree/e986f449fc8e6545efa87b1ddfb0e4a30851d49e) · [贡献指南](.github/CONTRIBUTING.md)
 
-本项目受 [Hugging Face Harness Adapters](https://huggingface.co/blog/harness-adapters-at-scale) 启发，独立实现单卡训练与评测。代码采用 [Apache 2.0](LICENSE)，上游署名见 [NOTICE](NOTICE)。
+本项目受 [Hugging Face Harness Adapters](https://huggingface.co/blog/harness-adapters-at-scale) 启发，独立实现单卡训练与评测。代码采用 [MIT 协议](LICENSE)，上游署名见 [NOTICE](NOTICE)。
