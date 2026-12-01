@@ -171,12 +171,32 @@ class CaptureProxy:
         trial = self.trials.get(request.match_info["trial"])
         if trial is None:
             raise web.HTTPNotFound(text="unknown trial")
-        body = await request.json()
+        try:
+            body = await request.json()
+        except ValueError:
+            return web.json_response(
+                {"error": {"message": "request body must be valid JSON", "type": "invalid_request_error"}},
+                status=400,
+            )
+        if not isinstance(body, dict) or not isinstance(body.get("messages"), list):
+            return web.json_response(
+                {"error": {"message": "messages list is required", "type": "invalid_request_error"}},
+                status=400,
+            )
         stream = bool(body.get("stream"))
         budget = trial.budget
         messages = body["messages"]
-        requested_max_tokens = int(body.get("max_tokens") or body.get("max_completion_tokens") or 1 << 30)
-        if requested_max_tokens <= 0:
+        raw_max_tokens = body.get("max_tokens")
+        if raw_max_tokens is None:
+            raw_max_tokens = body.get("max_completion_tokens")
+        try:
+            requested_max_tokens = (1 << 30) if raw_max_tokens is None else int(raw_max_tokens)
+        except (TypeError, ValueError):
+            return web.json_response(
+                {"error": {"message": "max_tokens must be an integer", "type": "invalid_request_error"}},
+                status=400,
+            )
+        if isinstance(raw_max_tokens, bool) or requested_max_tokens <= 0:
             return web.json_response(
                 {"error": {"message": "max_tokens must be positive", "type": "invalid_request_error"}},
                 status=400,

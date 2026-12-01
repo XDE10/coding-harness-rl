@@ -9,6 +9,11 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
+PYTHON_BIN="${PYTHON:-python3}"
+if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
+  PYTHON_BIN="python"
+fi
+
 export OCA_HOME="${OCA_HOME:-$HOME/.cache/oca}"
 HARNESS="${HARNESS:-pi}"
 STEPS="${STEPS:-50}"
@@ -20,13 +25,13 @@ ADV_MODE="${ADV_MODE:-dr_grpo}"
 OUT_DIR="${OUT_DIR:-${OCA_RUNS_DIR:-$REPO_ROOT/runs}/v5_${HARNESS}_${LOSS_MODE}_s${LORA_SEED}_r${ROLLOUT_SEED}}"
 TASK_PROTOCOL=protocol/screen_v5_multifile.json
 
-if ! python3 -m oca.train --mode train --out-dir "$OUT_DIR" --task-ids-file "$TASK_PROTOCOL" --check-task-pool; then
+if ! "$PYTHON_BIN" -m oca.train --mode train --out-dir "$OUT_DIR" --task-ids-file "$TASK_PROTOCOL" --check-task-pool; then
   echo "[run_train] Building SWE-smith-py multi-file training pool (zero overlap with SWE-bench_Verified)..."
-  timeout 1800 python3 -u -m oca.benchmarks.swe_smith_train --protocol "$TASK_PROTOCOL"
+  timeout 1800 "$PYTHON_BIN" -u -m oca.benchmarks.swe_smith_train --protocol "$TASK_PROTOCOL"
 fi
 
 echo "[run_train] Starting colocated RL: harness=$HARNESS steps=$STEPS lora_seed=$LORA_SEED rollout_seed=$ROLLOUT_SEED out=$OUT_DIR"
-python3 -u -m oca.train \
+"$PYTHON_BIN" -u -m oca.train \
   --config protocol/oca-v5.json \
   --mode train \
   --harness "$HARNESS" \

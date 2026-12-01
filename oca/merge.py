@@ -422,12 +422,18 @@ def main():
 
     parsed = []
     for spec in args.adapter:
+        if "=" not in spec:
+            ap.error(f"Invalid --adapter {spec!r}; expected name=path[:weight]")
         name, rest = spec.split("=", 1)
+        p_str, weight = rest, 0.5
         if ":" in rest and not Path(rest).exists():
-            p_str, w_str = rest.rsplit(":", 1)
-            weight = float(w_str)
-        else:
-            p_str, weight = rest, 0.5
+            cand_p, cand_w = rest.rsplit(":", 1)
+            if not (len(cand_p) == 1 and cand_w.startswith(("\\", "/"))):
+                try:
+                    weight = float(cand_w)
+                    p_str = cand_p
+                except ValueError:
+                    pass
         parsed.append((name, Path(p_str), weight))
 
     if args.analyze_activations_from is not None:

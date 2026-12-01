@@ -189,10 +189,15 @@ def runtime_identity(cfg: dict, harness_names: list[str]) -> dict:
             "version": reported,
             "sha256": digest,
         }
-    gpu = subprocess.run(
-        ["nvidia-smi", "--query-gpu=name,driver_version,memory.total", "--format=csv,noheader"],
-        capture_output=True, text=True, timeout=5, check=True,
-    ).stdout.splitlines() if shutil.which("nvidia-smi") else []
+    gpu = []
+    if shutil.which("nvidia-smi"):
+        try:
+            gpu = subprocess.run(
+                ["nvidia-smi", "--query-gpu=name,driver_version,memory.total", "--format=csv,noheader"],
+                capture_output=True, text=True, timeout=5, check=True,
+            ).stdout.splitlines()
+        except (OSError, subprocess.SubprocessError):
+            gpu = []
     return {"python": sys.version.split()[0], "packages": packages, "harnesses": harnesses, "gpu": gpu,
             "code_sha256": tree_fingerprint(Path(__file__).parent, exclude=_NON_EXEC_MODULES)}
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import html
 import json
 from pathlib import Path
 import statistics
@@ -78,7 +79,7 @@ def render_infra_profile_svg(profiles: list[tuple[str, dict]], out_svg: Path):
             ("train", bm["train"]),
             ("wake_hotswap", bm["sleep"] + bm["wake_hotswap"]),
         ]
-        els.append(f'<text x="{bar_x-12}" y="{y+22}" text-anchor="end" font-size="12" font-weight="600" fill="#1f2937">{label}</text>')
+        els.append(f'<text x="{bar_x-12}" y="{y+22}" text-anchor="end" font-size="12" font-weight="600" fill="#1f2937">{html.escape(str(label))}</text>')
         cx = float(bar_x)
         for key, val in parts:
             col = dict((k, c) for k, c, _ in colors)[key]
@@ -109,6 +110,8 @@ def main():
 
     profs = []
     for spec in args.run:
+        if "=" not in spec:
+            ap.error(f"Invalid --run {spec!r}; expected label=path/to/history.jsonl")
         label, p_str = spec.split("=", 1)
         profs.append((label, profile_history(Path(p_str))))
     print(json.dumps({k: v for k, v in profs}, indent=2))

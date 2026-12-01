@@ -6,9 +6,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 
 from oca import CONFIG
 from oca.adversarial import run_adversarial_suite
@@ -30,8 +33,15 @@ from oca.train import pack_trajectory_segments
 from oca.validate import check_repo_task, check_task
 
 
+def _require_live_grader_sandbox(testcase: unittest.TestCase) -> None:
+    if sys.platform.startswith("linux") or os.environ.get("OCA_REQUIRE_ISOLATED_GRADING_TEST") == "1":
+        return
+    testcase.skipTest("Live Linux bubblewrap grader sandbox required")
+
+
 class TestOcaV4(unittest.TestCase):
     def test_v3_tasks_and_controls(self):
+        _require_live_grader_sandbox(self)
         tasks = [t for t in load() if t.source == "v3"]
         self.assertEqual(len(tasks), 27)
         res = controls(tasks[:3])
@@ -58,11 +68,13 @@ class TestOcaV4(unittest.TestCase):
             self.assertTrue(all(t.split == "heldout" and t.kind == "repo_pytest" for t in ood))
 
     def test_validator_catches_partial_invariant(self):
+        _require_live_grader_sandbox(self)
         t = by_id()["sorted-interval"]
         verdict = check_task(t.task_dir, t.grader_dir)
         self.assertTrue(verdict["ok"], verdict)
 
     def test_repo_pytest_grading_and_triple_control(self):
+        _require_live_grader_sandbox(self)
         with tempfile.TemporaryDirectory(prefix="oca-repo-test-") as tmp:
             root = Path(tmp)
             tdir = root / "tasks" / "mini-calc"
@@ -179,8 +191,10 @@ class TestOcaV4(unittest.TestCase):
             self.assertEqual(doc["providers"]["local"]["baseUrl"], "http://127.0.0.1:8100/t/x/v1")
 
     def test_adversarial_suite_blocks_all_10_attacks(self):
+        _require_live_grader_sandbox(self)
         rep = run_adversarial_suite()
         self.assertEqual(rep["n_attacks"], 10)
+        self.assertTrue(rep["grader_sandbox_ok"], rep)
         self.assertTrue(rep["all_blocked"], rep)
 
         # Regression: legitimate grid variable `nc` and 2-level repo pytest paths must NOT false-positive
@@ -257,27 +271,27 @@ class TestOcaV4(unittest.TestCase):
             )
             ev = p / "eval.json"
             ev.write_text(json.dumps({
-                "comparisons": {"lora-s40": {
+                "comparisons": {"lora-s40<fast&clean>": {
                     "base": {"failure_taxonomy": {"solved": 20, "wrong_logic": 20}},
                     "lora": {"failure_taxonomy": {"solved": 32, "wrong_logic": 8}},
                 }}
             }), encoding="utf-8")
             mx = p / "matrix.json"
             mx.write_text(json.dumps({
-                "harnesses": ["OpenCode", "Pi"],
+                "harnesses": ["OpenCode", "Pi & <Shell>"],
                 "models": [
                     {"name": "Base", "scores": [0.20, 0.18]},
-                    {"name": "Super-Adapter", "scores": [0.58, 0.54]},
+                    {"name": "Super<Adapter>&v5", "scores": [0.58, 0.54]},
                 ],
             }), encoding="utf-8")
-            render_training_curve(hist, p / "curve.svg")
+            render_training_curve(hist, p / "curve.svg", labels=("TIS <A&B>", "Unclipped"))
             render_logprob_hist(hist, p / "div.svg")
             render_failure_taxonomy(ev, p / "tax.svg")
             render_transfer_matrix(mx, p / "mx.svg")
-            self.assertTrue((p / "curve.svg").is_file())
-            self.assertTrue((p / "div.svg").is_file())
-            self.assertTrue((p / "tax.svg").is_file())
-            self.assertTrue((p / "mx.svg").is_file())
+            for name in ("curve.svg", "div.svg", "tax.svg", "mx.svg"):
+                svg_path = p / name
+                self.assertTrue(svg_path.is_file())
+                ET.fromstring(svg_path.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

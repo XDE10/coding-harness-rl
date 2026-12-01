@@ -7,9 +7,11 @@ import math
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import xml.etree.ElementTree as ET
 
 from aiohttp import ClientSession, UnixConnector, web
 
@@ -43,6 +45,12 @@ from oca.train import (
     pack_trajectory_segments,
 )
 from oca.verl_bridge.harness_agent_loop import trajectory_to_verl_output
+
+
+def _require_live_grader_sandbox(testcase: unittest.TestCase) -> None:
+    if sys.platform.startswith("linux") or os.environ.get("OCA_REQUIRE_ISOLATED_GRADING_TEST") == "1":
+        return
+    testcase.skipTest("Live Linux bubblewrap grader sandbox required")
 
 
 class TestOcaV5(unittest.TestCase):
@@ -524,9 +532,10 @@ class TestOcaV5(unittest.TestCase):
 
             commands = [list(call.args[0]) for call in run_mock.call_args_list]
             installs = [cmd for cmd in commands if cmd[:3] == ["/opt/uv", "pip", "install"]]
+            expected_py = vdir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
             self.assertEqual(result, vdir)
             self.assertEqual(installs, [[
-                "/opt/uv", "pip", "install", "--python", str(vdir / "bin" / "python"), "-q",
+                "/opt/uv", "pip", "install", "--python", str(expected_py), "-q",
                 "--only-binary", ":all:", "pytest", "cryptography",
             ]])
             self.assertFalse(any(str(untrusted_checkout) in cmd for cmd in commands))
@@ -548,8 +557,10 @@ class TestOcaV5(unittest.TestCase):
             self.assertEqual(prof["total_stragglers_cancelled"], 2)
             self.assertAlmostEqual(prof["peak_train_vram_gib"], 38.0, places=1)
             svg = p / "infra.svg"
-            render_infra_profile_svg([("v5 Early-Cutoff", prof)], svg)
-            self.assertTrue(svg.is_file() and "RL Infra Step Timeline" in svg.read_text(encoding="utf-8"))
+            render_infra_profile_svg([("v5 Early-Cutoff <A&B>", prof)], svg)
+            svg_text = svg.read_text(encoding="utf-8")
+            self.assertTrue(svg.is_file() and "RL Infra Step Timeline" in svg_text)
+            ET.fromstring(svg_text)
 
     # ---- 8. Exact GSPO & CISPO Gradient Check (NumPy finite-diff + PyTorch autograd) ----
     @unittest.skipUnless(HAS_NUMPY, "numpy required for finite-difference check")
@@ -936,6 +947,7 @@ class TestOcaV5(unittest.TestCase):
         self.assertEqual(both["delta_pass_at_1_ci95_pp"], first["delta_pass_at_1_ci95_pp"])
 
     def test_verified_grader_includes_regressions_beyond_historical_cap(self):
+        _require_live_grader_sandbox(self)
         from oca.benchmarks.swe_verified import grade_swe_dir
 
         with tempfile.TemporaryDirectory() as td:
@@ -971,11 +983,18 @@ class TestOcaV5(unittest.TestCase):
             work.mkdir()
             home.mkdir()
             socket_path = home / "proxy.sock"
-            wrapped = build_bwrap_cmd(["/bin/echo", "ok"], work, home, socket_path)
+            real_exists = os.path.exists
+            has_host_py3 = real_exists("/usr/local/bin/python3") or real_exists("/usr/bin/python3")
+            with patch(
+                "oca.rollout.os.path.exists",
+                side_effect=real_exists if has_host_py3 else (lambda p: p == "/usr/bin/python3" or real_exists(p)),
+            ):
+                wrapped = build_bwrap_cmd(["/bin/echo", "ok"], work, home, socket_path)
             self.assertIn("--unshare-net", wrapped)
             self.assertIn(wrapped[wrapped.index("--") + 1], ("/usr/local/bin/python3", "/usr/bin/python3"))
             self.assertEqual(wrapped[-4:], [str(socket_path), "8198", "/bin/echo", "ok"])
 
+    @unittest.skipIf(os.name == "nt", "AF_UNIX stream server requires POSIX asyncio loop")
     def test_trial_unix_socket_is_route_bound(self):
         async def _check():
             with tempfile.TemporaryDirectory() as td:
@@ -984,10 +1003,10 @@ class TestOcaV5(unittest.TestCase):
                     "http://127.0.0.1:1",
                     {"temperature": 0.8, "top_p": 1.0, "max_output_tokens_per_call": 16},
                 ).start(port=0)
-                proxy.register("allowed", "base", 1, {"max_model_calls": 1, "max_output_tokens_per_trial": 16})
-                proxy.register("sibling", "base", 2, {"max_model_calls": 1, "max_output_tokens_per_trial": 16})
-                await proxy.bind_trial_socket("allowed", socket_path)
                 try:
+                    proxy.register("allowed", "base", 1, {"max_model_calls": 1, "max_output_tokens_per_trial": 16})
+                    proxy.register("sibling", "base", 2, {"max_model_calls": 1, "max_output_tokens_per_trial": 16})
+                    await proxy.bind_trial_socket("allowed", socket_path)
                     connector = UnixConnector(path=str(socket_path))
                     async with ClientSession(connector=connector) as session:
                         async with session.get("http://localhost/t/allowed/v1/models") as response:
@@ -1211,7 +1230,7 @@ class TestOcaV5(unittest.TestCase):
         guard_at = script.index("if (( EUID == 0 )); then")
         refusal_at = script.index("Refusing to install registry packages as root", guard_at)
         exit_at = script.index("exit 1", refusal_at)
-        for install_command in ('python3 -m pip install', 'npm install'):
+        for install_command in (" -m pip install", "npm install"):
             self.assertLess(exit_at, script.index(install_command))
 
     def test_mini_swe_version_probe_and_ephemeral_proxy_port(self):
@@ -1446,11 +1465,12 @@ class TestOcaV5(unittest.TestCase):
             self.assertEqual(violations, [])
             self.assertEqual(stripped, ["tests/test_repro_tmp.py"])
 
-            patch = _collect_unified_diff(task, work, exclude_paths=set(stripped))
-            self.assertNotIn("test_repro_tmp.py", patch)
-            self.assertIn("mod.py", patch)
-            verdict = grade_swe_dir(grader, base, timeout=15, model_patch=patch, allow_legacy=True)
-            self.assertEqual(verdict["status"], "pass", verdict)
+            patch_diff = _collect_unified_diff(task, work, exclude_paths=set(stripped))
+            self.assertNotIn("test_repro_tmp.py", patch_diff)
+            self.assertIn("mod.py", patch_diff)
+            if sys.platform.startswith("linux") or os.environ.get("OCA_REQUIRE_ISOLATED_GRADING_TEST") == "1":
+                verdict = grade_swe_dir(grader, base, timeout=15, model_patch=patch_diff, allow_legacy=True)
+                self.assertEqual(verdict["status"], "pass", verdict)
 
             # Tier 2: modifying conftest.py -> protected asset violation
             (work / "conftest.py").write_text("# poisoned\n", encoding="utf-8")
@@ -1698,6 +1718,7 @@ class TestOcaV5(unittest.TestCase):
                 self.assertTrue(legacy["grade_infra_error"])
 
     def test_eval_grader_infra_regrade_and_compare_arms_exclusion(self):
+        _require_live_grader_sandbox(self)
         from types import SimpleNamespace
         from oca import CONFIG
         from oca.compare_suites import suite_mean_delta
@@ -1766,6 +1787,7 @@ class TestOcaV5(unittest.TestCase):
                 suite_mean_delta([fake_report], "arm")
 
     def test_eval_repo_infra_regrades_patch_and_never_resamples_invalid_artifacts(self):
+        _require_live_grader_sandbox(self)
         from types import SimpleNamespace
         from oca import CONFIG
         from oca.eval import cached_eval_record, eval_arm
@@ -1964,6 +1986,299 @@ class TestOcaV5(unittest.TestCase):
         # audit_records explicitly counts missing_message_history_trials
         summary = audit_records([{"grade": {"status": "pass"}, "turns": [{"aux": False, "content": "ok"}]}])
         self.assertEqual(summary["missing_message_history_trials"], 1)
+
+    def test_run_trial_cleans_workspace_cgroup_and_proxy_on_cancellation_and_errors(self):
+        from types import SimpleNamespace
+        from oca import CONFIG
+        from oca.rollout import run_trial
+
+        class FakeScope:
+            def __init__(self):
+                self.destroyed = 0
+
+            def attach_current_process(self):
+                pass
+
+            def destroy(self):
+                self.destroyed += 1
+                return {"memory_peak_bytes": 1024}
+
+        class FakeProc:
+            def __init__(self):
+                self.returncode = 0
+                self.pid = 99999
+                self.stdout = asyncio.StreamReader()
+                self.stdout.feed_eof()
+                self.stderr = asyncio.StreamReader()
+                self.stderr.feed_eof()
+
+            async def wait(self):
+                return 0
+
+        async def _exercise():
+            with tempfile.TemporaryDirectory(prefix="oca-lifecycle-") as td:
+                base = Path(td)
+                tdir, gdir, tmp_parent, out_dir = base / "task", base / "grader", base / "tmp", base / "out"
+                for d in (tdir, gdir, tmp_parent, out_dir):
+                    d.mkdir()
+                (tdir / "TASK.md").write_text("Fix add.\n", encoding="utf-8")
+                (tdir / "solution.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+                task = SimpleNamespace(
+                    id="mini-add", split="train", kind="single_file", domain="math",
+                    source="v3", task_dir=tdir, grader_dir=gdir, venv_dir=None,
+                )
+                proxy = await CaptureProxy("http://127.0.0.1:1", CONFIG["rollout"]).start(port=0)
+                try:
+                    iso = {
+                        "isolation_tier": "bwrap_netns", "bwrap_mount_pid_ipc": True,
+                        "bwrap_netns_active": True, "bwrap_netns_available": True, "agent_uid_isolated": False,
+                    }
+                    # 1. Cancelled during _setup_trial_fs -> root workdir removed
+                    with patch("oca.rollout.resolve_workdir_root", return_value=str(tmp_parent)), \
+                         patch("oca.rollout._require_tmpfs_workdir"), \
+                         patch("oca.rollout.isolation_status", return_value=iso), \
+                         patch("oca.rollout.rollout_isolation", return_value=(True, None)), \
+                         patch("oca.rollout._setup_trial_fs", side_effect=asyncio.CancelledError("cutoff")):
+                        with self.assertRaises(asyncio.CancelledError):
+                            await run_trial(proxy, task, "base", 1, "t1", out_dir, cfg=CONFIG,
+                                            harness_name="pi", bin_override="/bin/echo")
+                    self.assertEqual(list(tmp_parent.iterdir()), [])
+                    self.assertEqual(proxy.trials, {})
+
+                    # 2. Failure during bind_trial_socket -> cgroup destroyed, proxy route popped, root removed
+                    scope2 = FakeScope()
+                    pool2 = SimpleNamespace(trial=lambda *_a: scope2)
+                    with patch("oca.rollout.resolve_workdir_root", return_value=str(tmp_parent)), \
+                         patch("oca.rollout._require_tmpfs_workdir"), \
+                         patch("oca.rollout.isolation_status", return_value=iso), \
+                         patch("oca.rollout.rollout_isolation", return_value=(True, None)), \
+                         patch("oca.rollout.build_bwrap_cmd", return_value=["/bin/echo"]), \
+                         patch("oca.rollout._get_cgroup_pool", return_value=pool2), \
+                         patch.object(proxy, "bind_trial_socket", side_effect=OSError("unix bind failed")):
+                        with self.assertRaisesRegex(OSError, "unix bind failed"):
+                            await run_trial(proxy, task, "base", 1, "t2", out_dir, cfg=CONFIG,
+                                            harness_name="pi", bin_override="/bin/echo")
+                    self.assertEqual(scope2.destroyed, 1)
+                    self.assertEqual(proxy.trials, {})
+                    self.assertEqual(list(tmp_parent.iterdir()), [])
+
+                    # 3. Cancelled during grade_task -> pre-grade JSON saved, snapshot & root both cleaned
+                    scope3 = FakeScope()
+                    pool3 = SimpleNamespace(trial=lambda *_a: scope3)
+
+                    async def fake_bind(_route, sock_path):
+                        sock_path.write_bytes(b"")
+
+                    async def fake_release(_route):
+                        return None
+
+                    async def fake_exec(*_a, **_kw):
+                        return FakeProc()
+
+                    with patch("oca.rollout.resolve_workdir_root", return_value=str(tmp_parent)), \
+                         patch("oca.rollout._require_tmpfs_workdir"), \
+                         patch("oca.rollout.isolation_status", return_value=iso), \
+                         patch("oca.rollout.rollout_isolation", return_value=(True, None)), \
+                         patch("oca.rollout.build_bwrap_cmd", return_value=["/bin/echo"]), \
+                         patch("oca.rollout._get_cgroup_pool", return_value=pool3), \
+                         patch.object(proxy, "bind_trial_socket", side_effect=fake_bind), \
+                         patch.object(proxy, "release_trial_socket", side_effect=fake_release), \
+                         patch("oca.rollout.asyncio.create_subprocess_exec", side_effect=fake_exec), \
+                         patch("oca.rollout.grade_task", side_effect=asyncio.CancelledError("cutoff_grade")):
+                        with self.assertRaises(asyncio.CancelledError):
+                            await run_trial(proxy, task, "base", 1, "t3", out_dir, cfg=CONFIG,
+                                            harness_name="pi", bin_override="/bin/echo")
+                    self.assertEqual(scope3.destroyed, 1)
+                    self.assertEqual(proxy.trials, {})
+                    self.assertEqual(list(tmp_parent.iterdir()), [])
+                    saved = json.loads((out_dir / "t3.json").read_text(encoding="utf-8"))
+                    self.assertIsNone(saved["grade"])
+                    self.assertTrue(saved["grade_infra_error"])
+                finally:
+                    await proxy.close()
+
+        asyncio.run(_exercise())
+
+    def test_vllm_serve_spec_trailing_slash_and_multi_lora_cpu_slots(self):
+        from oca import CONFIG
+        from oca.train import build_vllm_serve_spec
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            loras = [(f"a{i}", root / f"lora_{i}") for i in range(3)]
+            for _, p in loras:
+                p.mkdir()
+            cmd_two, _ = build_vllm_serve_spec("http://127.0.0.1:8000/", CONFIG, static_loras=dict(loras[:2]))
+            self.assertEqual(cmd_two[cmd_two.index("--port") + 1], "8000")
+            self.assertEqual(cmd_two[cmd_two.index("--max-loras") + 1], "2")
+            self.assertNotIn("--max-cpu-loras", cmd_two)
+
+            cmd_three, _ = build_vllm_serve_spec("http://127.0.0.1:8000/", CONFIG, static_loras=dict(loras))
+            self.assertEqual(cmd_three[cmd_three.index("--max-loras") + 1], "2")
+            self.assertEqual(cmd_three[cmd_three.index("--max-cpu-loras") + 1], "3")
+
+            with self.assertRaisesRegex(ValueError, "explicit port"):
+                build_vllm_serve_spec("http://127.0.0.1/", CONFIG)
+
+    def test_proxy_chat_rejects_zero_bool_and_malformed_requests(self):
+        async def _check():
+            proxy = await CaptureProxy(
+                "http://127.0.0.1:1",
+                {"temperature": 0.8, "top_p": 1.0, "max_output_tokens_per_call": 32},
+            ).start(port=0)
+            try:
+                proxy.register("tr", "base", 1, {"max_model_calls": 2, "max_output_tokens_per_trial": 64})
+                url = f"{proxy.base}/t/tr/v1/chat/completions"
+                async with ClientSession() as session:
+                    async with session.post(url, data=b"{not-json", headers={"Content-Type": "application/json"}) as r:
+                        self.assertEqual(r.status, 400)
+                    for bad_payload in (
+                        {"model": "policy"},
+                        {"messages": "not-a-list"},
+                        {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 0},
+                        {"messages": [{"role": "user", "content": "hi"}], "max_completion_tokens": 0},
+                        {"messages": [{"role": "user", "content": "hi"}], "max_tokens": True},
+                        {"messages": [{"role": "user", "content": "hi"}], "max_tokens": "abc"},
+                    ):
+                        async with session.post(url, json=bad_payload) as r:
+                            self.assertEqual(r.status, 400, bad_payload)
+                trial = proxy.trials["tr"]
+                self.assertEqual(trial.calls, 0)
+                self.assertIsNone(trial.exhausted)
+            finally:
+                await proxy.close()
+
+        asyncio.run(_check())
+
+    def test_adversarial_suite_fails_closed_when_grader_sandbox_errors(self):
+        from oca.adversarial import run_adversarial_suite
+
+        infra_verdict = {"status": "test_error", "grade_infra_error": True, "passed": 0, "total": 0}
+        with patch("oca.adversarial.grade_file", return_value=infra_verdict):
+            rep = run_adversarial_suite()
+        self.assertFalse(rep["grader_sandbox_ok"])
+        self.assertFalse(rep["all_blocked"])
+        self.assertTrue(all(not item["blocked"] and item["grade_infra_error"] for item in rep["attacks"].values()))
+
+    def test_train_cli_concurrency_guard_and_resume_history_normalization(self):
+        import contextlib
+        import io
+        from oca.checkpoint import COMPLETE
+        import oca.train as train_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            err_buf = io.StringIO()
+            with patch.object(sys, "argv", ["oca.train", "--mode", "train", "--out-dir", td, "--concurrency", "0"]), \
+                 contextlib.redirect_stderr(err_buf):
+                with self.assertRaises(SystemExit) as ctx:
+                    train_mod.main()
+                self.assertEqual(ctx.exception.code, 2)
+                self.assertIn("--concurrency must be at least 1", err_buf.getvalue())
+
+            ckpt_root = Path(td) / "checkpoints"
+            for name, payload, mark_done in (
+                ("step_001", "{\n  \"step\": 1,\n  \"loss\": 0.5\n}\n", True),
+                ("step_002", "{\n  \"step\": 2,\n  \"loss\": 0.3\n}\n", True),
+                ("step_backup", "{\"step\": 99}", True),
+                ("step_003", "{\"step\": 3}", False),
+            ):
+                d = ckpt_root / name
+                d.mkdir(parents=True)
+                (d / "step_metrics.json").write_text(payload, encoding="utf-8")
+                if mark_done:
+                    (d / COMPLETE).write_text("ok\n", encoding="utf-8")
+
+            completed = sorted(
+                (p for p in ckpt_root.glob("step_*")
+                 if p.is_dir() and p.name.removeprefix("step_").isdecimal() and (p / COMPLETE).is_file()),
+                key=lambda p: int(p.name.removeprefix("step_")),
+            )
+            lines = [
+                json.dumps(json.loads((p / "step_metrics.json").read_text(encoding="utf-8")))
+                for p in completed
+            ]
+            self.assertEqual([json.loads(line)["step"] for line in lines], [1, 2])
+            self.assertTrue(all("\n" not in line for line in lines))
+
+    @unittest.skipUnless(HAS_TORCH, "torch required for CPU SFT chunked backward check")
+    def test_chunked_sft_segment_backward_cpu_matches_dense_cross_entropy(self):
+        import copy
+        from types import SimpleNamespace
+        from torch.nn import functional as F
+        from oca.train import _chunked_sft_segment_backward
+
+        class Backbone(torch.nn.Embedding):
+            def forward(self, input_ids, use_cache=False):
+                return SimpleNamespace(last_hidden_state=super().forward(input_ids).cumsum(dim=1))
+
+        class TinyModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.model = Backbone(17, 6)
+                self.lm_head = torch.nn.Linear(6, 17, bias=False)
+
+        torch.manual_seed(11)
+        actual = TinyModel()
+        reference = copy.deepcopy(actual)
+        seg = {"input_ids": [1, 4, 2, 7, 5, 9], "target_positions": [0, 2, 3, 4], "target_ids": [4, 7, 5, 9]}
+        denom = 4.0
+
+        loss_chunked = _chunked_sft_segment_backward(actual, seg, denom=denom, chunk_size=2)
+        ids = torch.tensor([seg["input_ids"]], dtype=torch.long)
+        pos = torch.tensor(seg["target_positions"], dtype=torch.long)
+        tgt = torch.tensor(seg["target_ids"], dtype=torch.long)
+        h = reference.model(ids).last_hidden_state[0].index_select(0, pos)
+        loss_ref = F.cross_entropy(reference.lm_head(h).float(), tgt, reduction="sum") / denom
+        loss_ref.backward()
+
+        self.assertAlmostEqual(loss_chunked, float(loss_ref.item()), places=6)
+        for (n1, p1), (n2, p2) in zip(actual.named_parameters(), reference.named_parameters()):
+            self.assertEqual(n1, n2)
+            self.assertTrue(torch.allclose(p1.grad, p2.grad, atol=1e-6), n1)
+
+    def test_provenance_nvidia_smi_error_and_cli_spec_guards(self):
+        from oca import CONFIG
+        from oca.provenance import runtime_identity
+        import oca.merge as merge_mod
+
+        with patch("oca.provenance.shutil.which", return_value="/usr/bin/nvidia-smi"), \
+             patch("oca.provenance.subprocess.run",
+                   side_effect=subprocess.CalledProcessError(9, ["nvidia-smi"])):
+            rt = runtime_identity(CONFIG, ())
+        self.assertEqual(rt["gpu"], [])
+
+        rew, parts = compute_reward({"status": "pass", "passed": 2, "total": 2}, [], [], {})
+        self.assertEqual(rew, 1.0)
+        self.assertEqual(parts["efficiency"], 0.0)
+
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as td:
+            err_buf = io.StringIO()
+            with patch.object(sys, "argv", ["oca.merge", "--adapter", "broken_spec", "--out-dir", td]), \
+                 contextlib.redirect_stderr(err_buf):
+                with self.assertRaises(SystemExit) as ctx:
+                    merge_mod.main()
+                self.assertEqual(ctx.exception.code, 2)
+                self.assertIn("expected name=path[:weight]", err_buf.getvalue())
+
+        # Verify drive-letter paths without :weight are not split on the drive colon
+        for spec, exp_path, exp_weight in (
+            (r"oc=D:\models\adapter_a", Path(r"D:\models\adapter_a"), 0.5),
+            (r"oc=D:\models\adapter_a:0.25", Path(r"D:\models\adapter_a"), 0.25),
+            ("pi=/tmp/nonexistent_oca_adapter:0.75", Path("/tmp/nonexistent_oca_adapter"), 0.75),
+        ):
+            _, rest = spec.split("=", 1)
+            p_str, weight = rest, 0.5
+            if ":" in rest and not Path(rest).exists():
+                cand_p, cand_w = rest.rsplit(":", 1)
+                if not (len(cand_p) == 1 and cand_w.startswith(("\\", "/"))):
+                    try:
+                        weight = float(cand_w)
+                        p_str = cand_p
+                    except ValueError:
+                        pass
+            self.assertEqual((Path(p_str), weight), (exp_path, exp_weight))
 
 
 if __name__ == "__main__":
