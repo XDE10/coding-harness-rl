@@ -48,7 +48,7 @@ Adapter 选择与合并、训练记录、断点恢复和官方 SWE-bench 复判�
 - [`protocol/`](protocol/) 存放 V5 配置和冻结清单，[`tasks/`](tasks/)、[`grader/`](grader/) 和 [`data/`](data/) 存放基准题与评分材料。
 - [`tests/`](tests/) 存放 CPU 回归测试，[`docs/`](docs/) 存放技术报告和公开实验记录。
 
-[中文技术报告](docs/V5_EXPLAINER_ZH.md) · [English report](docs/V5_REPORT_EN.md) · [权重和评测报告](https://huggingface.co/XDE10/Qwen3.5-9B-Harness-Adapters-v5/tree/e986f449fc8e6545efa87b1ddfb0e4a30851d49e) · [贡献指南](.github/CONTRIBUTING.md)
+[完整成绩](docs/RESULTS.md) · [权重和评测报告](https://huggingface.co/XDE10/Qwen3.5-9B-Harness-Adapters-v5/tree/e986f449fc8e6545efa87b1ddfb0e4a30851d49e) · [贡献指南](.github/CONTRIBUTING.md)
 
 本项目受 [Hugging Face Harness Adapters](https://huggingface.co/blog/harness-adapters-at-scale) 启发，独立实现单卡训练与评测。项目代码采用 [MIT 协议](LICENSE)。开源评测题保留各自的[原始许可证和来源](data/ood_oss/LICENSES/README.md)。历史 TRL 代码的署名见[第三方署名](#third-party-attribution)。
 
@@ -109,9 +109,9 @@ Use the [reproduction guide](docs/REPRODUCIBILITY.md) for adapter selection and 
 - [`protocol/`](protocol/) records V5 settings and frozen task lists. [`tasks/`](tasks/), [`grader/`](grader/) and [`data/`](data/) contain benchmark inputs and grading fixtures.
 - [`tests/`](tests/) contains CPU regression tests. [`docs/`](docs/) contains technical reports and published evidence.
 
-[Technical report](docs/V5_REPORT_EN.md) · [中文技术报告](docs/V5_EXPLAINER_ZH.md) · [Weights and evaluation reports](https://huggingface.co/XDE10/Qwen3.5-9B-Harness-Adapters-v5/tree/e986f449fc8e6545efa87b1ddfb0e4a30851d49e) · [Contributing](.github/CONTRIBUTING.md)
+[Full results](docs/RESULTS.md) · [Weights and evaluation reports](https://huggingface.co/XDE10/Qwen3.5-9B-Harness-Adapters-v5/tree/e986f449fc8e6545efa87b1ddfb0e4a30851d49e) · [Contributing](.github/CONTRIBUTING.md)
 
-Coding Harness RL is an independent project inspired by [Hugging Face Harness Adapters](https://huggingface.co/blog/harness-adapters-at-scale). Hugging Face publishes the [TRL/Harbor training example](https://github.com/huggingface/trl/tree/b2686bf5c300756cdf878b84f83a48f794e2fb94/examples/async_grpo_harbor) and the [Super Adapter model card and weights](https://huggingface.co/harness-hub/Qwen3.8-27B-super-adapter). Our implementation and evaluation protocols are described in the technical report. Project code is licensed under the [MIT License](LICENSE).
+Coding Harness RL is an independent project inspired by [Hugging Face Harness Adapters](https://huggingface.co/blog/harness-adapters-at-scale). Hugging Face publishes the [TRL/Harbor training example](https://github.com/huggingface/trl/tree/b2686bf5c300756cdf878b84f83a48f794e2fb94/examples/async_grpo_harbor) and the [Super Adapter model card and weights](https://huggingface.co/harness-hub/Qwen3.8-27B-super-adapter). The [reproduction guide](docs/REPRODUCIBILITY.md) describes the evaluation protocols. Project code is licensed under the [MIT License](LICENSE).
 
 ## Third-party attribution
 
